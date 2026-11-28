@@ -4,7 +4,7 @@ import threading
 import time
 import traceback
 import discord
-from discord.ext import commands
+from discord import app_commands
 from flask import Flask
 
 try:
@@ -34,8 +34,9 @@ intents.guilds = True
 ANA_LOOP = asyncio.new_event_loop()
 asyncio.set_event_loop(ANA_LOOP)
 
-bot_alici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
-bot_verici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
+bot_alici = discord.Client(intents=intents, loop=ANA_LOOP)
+bot_verici = discord.Client(intents=intents, loop=ANA_LOOP)
+tree_alici = app_commands.CommandTree(bot_alici)
 
 # Aktif köprüleri ve ses kuyruklarını geçici tutmak için (kalıcı değil, ram üzerinde)
 aktif_kopruler = {}
@@ -167,18 +168,10 @@ async def _ses_koprusunu_durdur(sunucu_id: int):
         kaynak.cleanup()
 
 
-class KopruKontrolView(discord.ui.View):
-    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
-        super().__init__(timeout=300)
-        self.alici_kanal_id = alici_kanal_id
-        self.verici_kanal_id = verici_kanal_id
-        self.sunucu_id = sunucu_id
-
-    @discord.ui.select(
-        placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
-        min_values=1,
-        max_values=1,
-        options=[
+class KopruMenuSelect(discord.ui.Select):
+    def __init__(self, parent_view: "KopruKontrolView"):
+        self.parent_view = parent_view
+        options = [
             discord.SelectOption(
                 label="Alıcı -> Verici (Standart)",
                 description="Alıcı bot kaynak odada dinler, Verici bot hedef odada yaymlar",
@@ -194,9 +187,27 @@ class KopruKontrolView(discord.ui.View):
                 description="Aktif bağlantıyı sonlandırır",
                 value="stop",
             ),
-        ],
-    )
-    async def menu_sec(self, select: discord.ui.Select, interaction: discord.Interaction):
+        ]
+        super().__init__(
+            placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.parent_view.menu_sec(interaction, self)
+
+
+class KopruKontrolView(discord.ui.View):
+    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
+        super().__init__(timeout=300)
+        self.alici_kanal_id = alici_kanal_id
+        self.verici_kanal_id = verici_kanal_id
+        self.sunucu_id = sunucu_id
+        self.add_item(KopruMenuSelect(self))
+
+    async def menu_sec(self, interaction: discord.Interaction, select: discord.ui.Select):
         secim = select.values[0]
 
         if secim == "swap":
@@ -303,27 +314,21 @@ class KopruKontrolView(discord.ui.View):
             await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
 
 
-class KopruModal(discord.ui.Modal):
-    def __init__(self):
-        super().__init__(title="Ses Köprüsü Kanal ID Girişi")
+class KopruModal(discord.ui.Modal, title="Ses Köprüsü Kanal ID Girişi"):
+    alici_input = discord.ui.TextInput(
+        label="Alıcı botun kanal ID'si",
+        placeholder="Örn: 123456789012345678",
+        style=discord.TextStyle.short,
+        required=True,
+    )
+    verici_input = discord.ui.TextInput(
+        label="Verici botun kanal ID'si",
+        placeholder="Örn: 987654321098765432",
+        style=discord.TextStyle.short,
+        required=True,
+    )
 
-        self.alici_input = discord.ui.InputText(
-            label="Alıcı botun kanal ID'si",
-            placeholder="Örn: 123456789012345678",
-            style=discord.InputTextStyle.short,
-            required=True,
-        )
-        self.verici_input = discord.ui.InputText(
-            label="Verici botun kanal ID'si",
-            placeholder="Örn: 987654321098765432",
-            style=discord.InputTextStyle.short,
-            required=True,
-        )
-
-        self.add_item(self.alici_input)
-        self.add_item(self.verici_input)
-
-    async def callback(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction):
         alici_raw = self.alici_input.value.strip()
         verici_raw = self.verici_input.value.strip()
 
@@ -353,13 +358,17 @@ class KopruModal(discord.ui.Modal):
         await interaction.response.send_message(embed=menu_embed, view=view, ephemeral=True)
 
 
-@bot_alici.slash_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
-async def kopru_ac(ctx: discord.ApplicationContext):
-    await ctx.send_modal(KopruModal())
+@tree_alici.command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+async def kopru_ac(interaction: discord.Interaction):
+    await interaction.response.send_modal(KopruModal())
 
 
 @bot_alici.event
 async def on_ready():
+    try:
+        await tree_alici.sync()
+    except Exception as exc:
+        print(f"[SYNC HATA] {type(exc).__name__}: {exc}", flush=True)
     print(f"[Alıcı] Aktif: {bot_alici.user}", flush=True)
 
 
