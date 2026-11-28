@@ -1,5 +1,4 @@
 import asyncio
-import io
 import os
 import threading
 import time
@@ -52,7 +51,7 @@ class KopruSesKaynagi(discord.AudioSource):
         self.loop = loop
         self.kuyruk: asyncio.Queue[bytes] = asyncio.Queue(maxsize=250)
         self.tampon = bytearray()
-        self.frame_boyutu = 3840  # 20ms stereo 48kHz 16-bit PCM (960 sample * 2 kanal * 2 byte)
+        self.frame_boyutu = 3840  # 20ms stereo 48kHz 16-bit PCM
         self._son_ses_zamani = time.monotonic()
 
     def pcm_ekle(self, pcm_data: bytes):
@@ -81,7 +80,6 @@ class KopruSesKaynagi(discord.AudioSource):
                 if parca:
                     self.tampon.extend(parca)
             except Exception:
-                # Ses gelmiyorsa sessizlik frame'i gönder (bağlantı kopmasın)
                 return b"\x00" * self.frame_boyutu
 
         cikti = bytes(self.tampon[: self.frame_boyutu])
@@ -223,7 +221,6 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        # secim == "normal" -> Ortak ANA_LOOP üzerinde güvenli ses bağlantısı + ses akışı
         await interaction.response.defer(ephemeral=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
