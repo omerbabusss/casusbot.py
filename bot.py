@@ -1,6 +1,7 @@
 import asyncio
 import os
 import threading
+import traceback
 import discord
 from discord.ext import commands
 from flask import Flask
@@ -79,9 +80,9 @@ class KopruKontrolView(discord.ui.View):
                 guild = b.get_guild(self.sunucu_id)
                 if guild and guild.voice_client:
                     fut = asyncio.run_coroutine_threadsafe(
-                        guild.voice_client.disconnect(), b.loop
+                        guild.voice_client.disconnect(force=True), b.loop
                     )
-                    fut.result(timeout=10)
+                    fut.result(timeout=15)
             aktif_kopruler.pop(self.sunucu_id, None)
             await interaction.response.edit_message(
                 content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
@@ -90,7 +91,7 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        # secim == "normal" -> Her botu kendi loop'unda ilgili odaya bağla
+        # secim == "normal" -> Botları sırayla ilgili odaya bağla
         await interaction.response.defer(ephemeral=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
@@ -113,22 +114,28 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        async def _bagla_bot(bot_inst: commands.Bot, guild_inst: discord.Guild, kanal: discord.VoiceChannel):
-            if guild_inst.voice_client:
-                await guild_inst.voice_client.move_to(kanal, timeout=10.0)
-            else:
-                await kanal.connect(timeout=10.0, reconnect=True)
+        async def _bagla_bot(bot_inst: commands.Bot, guild_inst: discord.Guild, kanal: discord.VoiceChannel, etiket: str):
+            try:
+                if guild_inst.voice_client:
+                    if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
+                        return
+                    await guild_inst.voice_client.disconnect(force=True)
+                await kanal.connect(timeout=20.0, reconnect=True)
+            except Exception as exc:
+                print(f"[SES BAGLANTI HATA - {etiket}] {type(exc).__name__}: {exc}", flush=True)
+                traceback.print_exc()
+                raise
 
         try:
             fut_alici = asyncio.run_coroutine_threadsafe(
-                _bagla_bot(bot_alici, guild_alici, alici_kanal), bot_alici.loop
+                _bagla_bot(bot_alici, guild_alici, alici_kanal, "ALICI"), bot_alici.loop
             )
-            fut_verici = asyncio.run_coroutine_threadsafe(
-                _bagla_bot(bot_verici, guild_verici, verici_kanal), bot_verici.loop
-            )
+            fut_alici.result(timeout=25)
 
-            fut_alici.result(timeout=12)
-            fut_verici.result(timeout=12)
+            fut_verici = asyncio.run_coroutine_threadsafe(
+                _bagla_bot(bot_verici, guild_verici, verici_kanal, "VERICI"), bot_verici.loop
+            )
+            fut_verici.result(timeout=25)
 
             aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
 
@@ -205,12 +212,12 @@ async def kopru_ac(ctx: discord.ApplicationContext):
 
 @bot_alici.event
 async def on_ready():
-    print(f"[Alıcı] Aktif: {bot_alici.user}")
+    print(f"[Alıcı] Aktif: {bot_alici.user}", flush=True)
 
 
 @bot_verici.event
 async def on_ready():
-    print(f"[Yayıncı] Aktif: {bot_verici.user}")
+    print(f"[Yayıncı] Aktif: {bot_verici.user}", flush=True)
 
 
 def start_bot_in_thread(bot_inst: commands.Bot, token: str):
