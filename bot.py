@@ -15,7 +15,7 @@ def home():
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 # --- TOKENLER ---
 TOKEN_1 = os.environ.get("TOKEN_1")  # Dinleyici / Alıcı bot
@@ -76,13 +76,11 @@ class KopruKontrolView(discord.ui.View):
             return
 
         if secim == "stop":
-            for b in (bot_alici, bot_verici):
+            for etiket, b in (("ALICI", bot_alici), ("VERICI", bot_verici)):
                 guild = b.get_guild(self.sunucu_id)
                 if guild and guild.voice_client:
-                    fut = asyncio.run_coroutine_threadsafe(
-                        guild.voice_client.disconnect(force=True), b.loop
-                    )
-                    fut.result(timeout=15)
+                    print(f"[KOPRU KAPAT - {etiket}] Odadan cikiliyor...", flush=True)
+                    await guild.voice_client.disconnect(force=True)
             aktif_kopruler.pop(self.sunucu_id, None)
             await interaction.response.edit_message(
                 content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
@@ -91,7 +89,7 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        # secim == "normal" -> Botları sırayla ilgili odaya bağla
+        # secim == "normal" -> Aynı event loop içinde güvenli bağlantı
         await interaction.response.defer(ephemeral=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
@@ -114,28 +112,25 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        async def _bagla_bot(bot_inst: commands.Bot, guild_inst: discord.Guild, kanal: discord.VoiceChannel, etiket: str):
-            try:
-                if guild_inst.voice_client:
-                    if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
-                        return
-                    await guild_inst.voice_client.disconnect(force=True)
-                await kanal.connect(timeout=20.0, reconnect=True)
-            except Exception as exc:
-                print(f"[SES BAGLANTI HATA - {etiket}] {type(exc).__name__}: {exc}", flush=True)
-                traceback.print_exc()
-                raise
+        async def _bagla_tek_bot(guild_inst: discord.Guild, kanal: discord.VoiceChannel, etiket: str):
+            print(f"[SES ADIM - {etiket}] Kanal {kanal.id} ({kanal.name}) kontrol ediliyor...", flush=True)
+            if guild_inst.voice_client:
+                if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
+                    print(f"[SES ADIM - {etiket}] Zaten bu kanalda.", flush=True)
+                    return
+                print(f"[SES ADIM - {etiket}] Mevcut ses baglantisi kapatiliyor...", flush=True)
+                await guild_inst.voice_client.disconnect(force=True)
+
+            print(f"[SES ADIM - {etiket}] kanal.connect() baslatiliyor...", flush=True)
+            vc = await asyncio.wait_for(
+                kanal.connect(timeout=15.0, reconnect=True),
+                timeout=16.0,
+            )
+            print(f"[SES ADIM - {etiket}] Baglandi! is_connected={vc.is_connected()}", flush=True)
 
         try:
-            fut_alici = asyncio.run_coroutine_threadsafe(
-                _bagla_bot(bot_alici, guild_alici, alici_kanal, "ALICI"), bot_alici.loop
-            )
-            fut_alici.result(timeout=25)
-
-            fut_verici = asyncio.run_coroutine_threadsafe(
-                _bagla_bot(bot_verici, guild_verici, verici_kanal, "VERICI"), bot_verici.loop
-            )
-            fut_verici.result(timeout=25)
+            await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI")
+            await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI")
 
             aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
 
@@ -149,9 +144,16 @@ class KopruKontrolView(discord.ui.View):
 
             await interaction.followup.send(embed=onay_embed, ephemeral=True)
 
+        except asyncio.TimeoutError:
+            print("[KOPRU HATA] kanal.connect() 16 saniyede yanit vermedi (TimeoutError).", flush=True)
+            await interaction.followup.send(
+                "⚠️ Bağlantı zaman aşımına uğradı (`kanal.connect` yanıt vermedi). Render logundaki `[SES ADIM ...]` satırlarını kontrol edelim.",
+                ephemeral=True,
+            )
         except Exception as e:
             hata_detay = f"{type(e).__name__}: {repr(e)}"
             print(f"[KOPRU HATA] {hata_detay}", flush=True)
+            traceback.print_exc()
             await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
 
 
@@ -220,28 +222,23 @@ async def on_ready():
     print(f"[Yayıncı] Aktif: {bot_verici.user}", flush=True)
 
 
-def start_bot_in_thread(bot_inst: commands.Bot, token: str):
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(bot_inst.start(token))
-
-
-def main():
+async def main():
     threading.Thread(target=run_flask, daemon=True).start()
 
-    threads = []
+    tasks = []
     if TOKEN_1:
-        t1 = threading.Thread(target=start_bot_in_thread, args=(bot_alici, TOKEN_1), daemon=True)
-        t1.start()
-        threads.append(t1)
-    if TOKEN_2:
-        t2 = threading.Thread(target=start_bot_in_thread, args=(bot_verici, TOKEN_2), daemon=True)
-        t2.start()
-        threads.append(t2)
+        tasks.append(asyncio.create_task(bot_alici.start(TOKEN_1)))
+    else:
+        print("[UYARI] TOKEN_1 ortam değişkeni bulunamadı!", flush=True)
 
-    for t in threads:
-        t.join()
+    if TOKEN_2:
+        tasks.append(asyncio.create_task(bot_verici.start(TOKEN_2)))
+    else:
+        print("[UYARI] TOKEN_2 ortam değişkeni bulunamadı!", flush=True)
+
+    if tasks:
+        await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
