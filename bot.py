@@ -1,32 +1,27 @@
 import asyncio
+import io
 import os
 import queue
 import threading
+import aiohttp
 import discord
-from discord.ext import commands
 from flask import Flask
 
-# ==========================================
-# AYARLAR (Render Environment Variables)
-# ==========================================
-TOKEN_DINLEYICI = os.getenv("TOKEN_1")  # 1. Bot (Sesi alan bot)
-TOKEN_YAYINCI = os.getenv("TOKEN_2")    # 2. Bot (Sesi çalan bot)
+TOKEN_DINLEYICI = os.getenv("TOKEN_1")  # Ses Kaydedici / Alıcı bot token'ı
+TOKEN_YAYINCI = os.getenv("TOKEN_2")    # Ses Verici / Yayıncı bot token'ı
 
-KAYNAK_KANAL_ID = int(os.getenv("KAYNAK_KANAL_ID", "0"))  # Dinlenecek kanal ID
-HEDEF_KANAL_ID = int(os.getenv("HEDEF_KANAL_ID", "0"))    # Sesin iletileceği kanal ID
-
-# İki bot arasında paylaşılan canlı ses kuyruğu (RAM)
-ses_kuyrugu = queue.Queue(maxsize=500)
+# guild_id -> {"kuyruk": queue.Queue, "kaynak_vc": VoiceClient, "hedef_vc": VoiceClient}
+sunucu_kopruleri = {}
 
 # ==========================================
-# RENDER İÇİN WEB SUNUCUSU (Keep-Alive)
+# RENDER KEEP-ALIVE WEB SUNUCUSU
 # ==========================================
 app = Flask(__name__)
 
 
 @app.route("/")
 def home():
-    return "Ses Koprusu Aktif!"
+    return "Coklu Sunucu Ses Koprusu Aktif!"
 
 
 def run_web():
@@ -35,31 +30,32 @@ def run_web():
 
 
 # ==========================================
-# ÖZEL SES YAKALAYICI (SINK) & SES KAYNAĞI
+# SES SINK & KAYNAK (SUNUCU KUYRUĞUNA ÖZEL)
 # ==========================================
-class CanliSesSink(discord.sinks.Sink):
-    """Kaynak kanaldaki ses paketlerini yakalayıp kuyruğa ekler."""
+class SunucuSesSink(discord.sinks.Sink):
+    def __init__(self, target_queue: queue.Queue):
+        super().__init__()
+        self.target_queue = target_queue
 
     def write(self, data, user):
-        # data: 20ms'lik ham PCM ses verisi (48kHz, 16-bit, stereo -> 3840 byte)
-        if not ses_kuyrugu.full():
-            ses_kuyrugu.put(data)
+        if not self.target_queue.full():
+            self.target_queue.put(data)
 
     def cleanup(self):
         pass
 
 
-class CanliSesKaynagi(discord.AudioSource):
-    """Kuyruktaki ses paketlerini alıp 2. botun kanalında çalar."""
+class SunucuSesKaynagi(discord.AudioSource):
+    def __init__(self, target_queue: queue.Queue):
+        self.target_queue = target_queue
 
     def read(self):
         try:
-            data = ses_kuyrugu.get(timeout=0.5)
+            data = self.target_queue.get(timeout=0.5)
             if len(data) < 3840:
                 data += b"\x00" * (3840 - len(data))
             return data[:3840]
         except queue.Empty:
-            # Ses yoksa bağlantı kopmaması için 20ms sessizlik gönder
             return b"\x00" * 3840
 
     def is_opus(self):
@@ -67,53 +63,137 @@ class CanliSesKaynagi(discord.AudioSource):
 
 
 # ==========================================
-# 1. BOT: DİNLEYİCİ (KAYNAK KANAL)
+# İKİ BOT İSTEMCİSİ
 # ==========================================
 intents = discord.Intents.default()
 intents.guilds = True
 intents.voice_states = True
 
-bot_dinleyici = commands.Bot(command_prefix="!d_", intents=intents)
+bot_dinleyici = discord.Bot(intents=intents)
+bot_yayinci = discord.Bot(intents=intents)
+
+
+async def kopru_kapat(guild_id: int):
+    kopru = sunucu_kopruleri.pop(guild_id, None)
+    if not kopru:
+        return
+    kaynak_vc = kopru.get("kaynak_vc")
+    hedef_vc = kopru.get("hedef_vc")
+    if kaynak_vc and kaynak_vc.is_connected():
+        try:
+            kaynak_vc.stop_recording()
+        except Exception:
+            pass
+        await kaynak_vc.disconnect()
+    if hedef_vc and hedef_vc.is_connected():
+        if hedef_vc.is_playing():
+            hedef_vc.stop()
+        await hedef_vc.disconnect()
+
+
+@bot_dinleyici.slash_command(name="kopru-ac", description="Bu sunucuda iki ses kanalı arasında canlı köprü açar.")
+async def kopru_ac(
+    ctx: discord.ApplicationContext,
+    kaynak_kanal: discord.VoiceChannel,
+    hedef_kanal: discord.VoiceChannel,
+):
+    await ctx.defer()
+    guild = ctx.guild
+    if guild is None:
+        await ctx.respond("Bu komut yalnızca sunucularda kullanılabilir.", ephemeral=True)
+        return
+
+    if kaynak_kanal.id == hedef_kanal.id:
+        await ctx.respond("Kaynak ve hedef kanal aynı olamaz.", ephemeral=True)
+        return
+
+    await kopru_kapat(guild.id)
+
+    yayinci_guild = bot_yayinci.get_guild(guild.id)
+    if yayinci_guild is None:
+        await ctx.respond("İkinci bot (Ses Verici) bu sunucuda bulunamadı.", ephemeral=True)
+        return
+
+    yayinci_hedef = yayinci_guild.get_channel(hedef_kanal.id)
+    if not isinstance(yayinci_hedef, discord.VoiceChannel):
+        await ctx.respond("Hedef ses kanalına ikinci bot erişemedi.", ephemeral=True)
+        return
+
+    kuyruk = queue.Queue(maxsize=500)
+    kaynak_vc = await kaynak_kanal.connect()
+    hedef_vc = await yayinci_hedef.connect()
+
+    kaynak_vc.start_recording(SunucuSesSink(kuyruk), lambda sink, *args: None)
+    if not hedef_vc.is_playing():
+        hedef_vc.play(SunucuSesKaynagi(kuyruk))
+
+    sunucu_kopruleri[guild.id] = {
+        "kuyruk": kuyruk,
+        "kaynak_vc": kaynak_vc,
+        "hedef_vc": hedef_vc,
+    }
+
+    await ctx.respond(
+        f"Köprü açıldı: **{kaynak_kanal.name}** (Ses Kaydedici) -> **{hedef_kanal.name}** (Ses Verici)."
+    )
+
+
+@bot_dinleyici.slash_command(name="kopru-kapat", description="Bu sunucudaki aktif ses köprüsünü kapatır.")
+async def kopru_kapat_cmd(ctx: discord.ApplicationContext):
+    if ctx.guild is None:
+        return
+    await kopru_kapat(ctx.guild.id)
+    await ctx.respond("Bu sunucudaki ses köprüsü kapatıldı.")
+
+
+@bot_dinleyici.slash_command(
+    name="bot-profil",
+    description="Botların bu sunucudaki adını veya global profilini günceller.",
+)
+async def bot_profil(
+    ctx: discord.ApplicationContext,
+    hedef_bot: discord.Option(str, "Hangi bot?", choices=["dinleyici", "yayinci"]),
+    sunucu_adi: discord.Option(str, "Bu sunucudaki görünen ad", required=False, default=None),
+    global_ad: discord.Option(str, "Botun genel kullanıcı adı (saatte max 2)", required=False, default=None),
+    avatar_url: discord.Option(str, "Yeni profil resmi URL'si", required=False, default=None),
+):
+    await ctx.defer(ephemeral=True)
+    aktif_bot = bot_dinleyici if hedef_bot == "dinleyici" else bot_yayinci
+
+    if sunucu_adi and ctx.guild:
+        me = ctx.guild.get_member(aktif_bot.user.id)
+        if me:
+            await me.edit(nick=sunucu_adi)
+
+    if global_ad:
+        await aktif_bot.user.edit(username=global_ad)
+
+    if avatar_url:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(avatar_url) as resp:
+                if resp.status == 200:
+                    img_bytes = await resp.read()
+                    await aktif_bot.user.edit(avatar=img_bytes)
+                else:
+                    await ctx.respond("Avatar görseli indirilemedi.", ephemeral=True)
+                    return
+
+    await ctx.respond("Profil ayarları güncellendi.", ephemeral=True)
 
 
 @bot_dinleyici.event
 async def on_ready():
-    print(f"[1. Bot - Dinleyici] Hazır: {bot_dinleyici.user}")
-    kanal = bot_dinleyici.get_channel(KAYNAK_KANAL_ID)
-    if kanal and isinstance(kanal, discord.VoiceChannel):
-        vc = await kanal.connect()
-        vc.start_recording(CanliSesSink(), lambda sink, *args: None)
-        print(f"[1. Bot] '{kanal.name}' kanalından ses aktarımı başlatıldı.")
-    else:
-        print("[HATA] Kaynak ses kanalı bulunamadı veya ID hatalı!")
-
-
-# ==========================================
-# 2. BOT: YAYINCI (HEDEF KANAL)
-# ==========================================
-bot_yayinci = commands.Bot(command_prefix="!y_", intents=intents)
+    print(f"[Dinleyici] Aktif: {bot_dinleyici.user}")
 
 
 @bot_yayinci.event
 async def on_ready():
-    print(f"[2. Bot - Yayıncı] Hazır: {bot_yayinci.user}")
-    kanal = bot_yayinci.get_channel(HEDEF_KANAL_ID)
-    if kanal and isinstance(kanal, discord.VoiceChannel):
-        vc = await kanal.connect()
-        if not vc.is_playing():
-            vc.play(CanliSesKaynagi())
-        print(f"[2. Bot] '{kanal.name}' kanalına canlı yayın başlatıldı.")
-    else:
-        print("[HATA] Hedef ses kanalı bulunamadı veya ID hatalı!")
+    print(f"[Yayıncı] Aktif: {bot_yayinci.user}")
 
 
-# ==========================================
-# İKİ BOTU AYNI ANDA BAŞLATMA
-# ==========================================
 async def main():
     if not TOKEN_DINLEYICI or not TOKEN_YAYINCI:
-        raise ValueError("Lütfen TOKEN_1 ve TOKEN_2 ortam değişkenlerini ayarlayın!")
-
+        raise ValueError("TOKEN_1 ve TOKEN_2 ortam değişkenleri tanımlanmalı!")
     await asyncio.gather(
         bot_dinleyici.start(TOKEN_DINLEYICI),
         bot_yayinci.start(TOKEN_YAYINCI),
@@ -122,3 +202,4 @@ async def main():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
+    asyncio.run(main())
