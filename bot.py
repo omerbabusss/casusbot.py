@@ -1,205 +1,219 @@
 import asyncio
-import io
 import os
-import queue
-import threading
-import aiohttp
 import discord
+from discord.ext import commands
 from flask import Flask
 
-TOKEN_DINLEYICI = os.getenv("TOKEN_1")  # Ses Kaydedici / Alıcı bot token'ı
-TOKEN_YAYINCI = os.getenv("TOKEN_2")    # Ses Verici / Yayıncı bot token'ı
-
-# guild_id -> {"kuyruk": queue.Queue, "kaynak_vc": VoiceClient, "hedef_vc": VoiceClient}
-sunucu_kopruleri = {}
-
-# ==========================================
-# RENDER KEEP-ALIVE WEB SUNUCUSU
-# ==========================================
+# --- FLASK WEB SUNUCUSU (UptimeRobot için) ---
 app = Flask(__name__)
-
 
 @app.route("/")
 def home():
-    return "Coklu Sunucu Ses Koprusu Aktif!"
+    return "Coklu Sunucu Ses Koprusu Aktif!", 200
 
-
-def run_web():
+def run_flask():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
+# --- TOKENLER ---
+TOKEN_1 = os.environ.get("TOKEN_1")  # Dinleyici / Alıcı bot
+TOKEN_2 = os.environ.get("TOKEN_2")  # Yayıncı / Verici bot
 
-# ==========================================
-# SES SINK & KAYNAK (SUNUCU KUYRUĞUNA ÖZEL)
-# ==========================================
-class SunucuSesSink(discord.sinks.Sink):
-    def __init__(self, target_queue: queue.Queue):
-        super().__init__()
-        self.target_queue = target_queue
-
-    def write(self, data, user):
-        if not self.target_queue.full():
-            self.target_queue.put(data)
-
-    def cleanup(self):
-        pass
-
-
-class SunucuSesKaynagi(discord.AudioSource):
-    def __init__(self, target_queue: queue.Queue):
-        self.target_queue = target_queue
-
-    def read(self):
-        try:
-            data = self.target_queue.get(timeout=0.5)
-            if len(data) < 3840:
-                data += b"\x00" * (3840 - len(data))
-            return data[:3840]
-        except queue.Empty:
-            return b"\x00" * 3840
-
-    def is_opus(self):
-        return False
-
-
-# ==========================================
-# İKİ BOT İSTEMCİSİ
-# ==========================================
 intents = discord.Intents.default()
-intents.guilds = True
 intents.voice_states = True
+intents.guilds = True
 
-bot_dinleyici = discord.Bot(intents=intents)
-bot_yayinci = discord.Bot(intents=intents)
+bot_alici = commands.Bot(command_prefix="!", intents=intents)
+bot_verici = commands.Bot(command_prefix="!", intents=intents)
 
-
-async def kopru_kapat(guild_id: int):
-    kopru = sunucu_kopruleri.pop(guild_id, None)
-    if not kopru:
-        return
-    kaynak_vc = kopru.get("kaynak_vc")
-    hedef_vc = kopru.get("hedef_vc")
-    if kaynak_vc and kaynak_vc.is_connected():
-        try:
-            kaynak_vc.stop_recording()
-        except Exception:
-            pass
-        await kaynak_vc.disconnect()
-    if hedef_vc and hedef_vc.is_connected():
-        if hedef_vc.is_playing():
-            hedef_vc.stop()
-        await hedef_vc.disconnect()
+# Aktif köprüleri geçici tutmak için (kalıcı değil, ram üzerinde)
+aktif_kopruler = {}
 
 
-@bot_dinleyici.slash_command(name="kopru-ac", description="Bu sunucuda iki ses kanalı arasında canlı köprü açar.")
-async def kopru_ac(
-    ctx: discord.ApplicationContext,
-    kaynak_kanal: discord.VoiceChannel,
-    hedef_kanal: discord.VoiceChannel,
-):
-    await ctx.defer()
-    guild = ctx.guild
-    if guild is None:
-        await ctx.respond("Bu komut yalnızca sunucularda kullanılabilir.", ephemeral=True)
-        return
+class KopruKontrolView(discord.ui.View):
+    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
+        super().__init__(timeout=300)
+        self.alici_kanal_id = alici_kanal_id
+        self.verici_kanal_id = verici_kanal_id
+        self.sunucu_id = sunucu_id
 
-    if kaynak_kanal.id == hedef_kanal.id:
-        await ctx.respond("Kaynak ve hedef kanal aynı olamaz.", ephemeral=True)
-        return
-
-    await kopru_kapat(guild.id)
-
-    yayinci_guild = bot_yayinci.get_guild(guild.id)
-    if yayinci_guild is None:
-        await ctx.respond("İkinci bot (Ses Verici) bu sunucuda bulunamadı.", ephemeral=True)
-        return
-
-    yayinci_hedef = yayinci_guild.get_channel(hedef_kanal.id)
-    if not isinstance(yayinci_hedef, discord.VoiceChannel):
-        await ctx.respond("Hedef ses kanalına ikinci bot erişemedi.", ephemeral=True)
-        return
-
-    kuyruk = queue.Queue(maxsize=500)
-    kaynak_vc = await kaynak_kanal.connect()
-    hedef_vc = await yayinci_hedef.connect()
-
-    kaynak_vc.start_recording(SunucuSesSink(kuyruk), lambda sink, *args: None)
-    if not hedef_vc.is_playing():
-        hedef_vc.play(SunucuSesKaynagi(kuyruk))
-
-    sunucu_kopruleri[guild.id] = {
-        "kuyruk": kuyruk,
-        "kaynak_vc": kaynak_vc,
-        "hedef_vc": hedef_vc,
-    }
-
-    await ctx.respond(
-        f"Köprü açıldı: **{kaynak_kanal.name}** (Ses Kaydedici) -> **{hedef_kanal.name}** (Ses Verici)."
+    @discord.ui.select(
+        placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(
+                label="Alıcı -> Verici (Standart)",
+                description="Alıcı bot kaynak odada dinler, Verici bot hedef odada yaymlar",
+                value="normal",
+            ),
+            discord.SelectOption(
+                label="Ters Eşleşme (ID'leri Yer Değiştir)",
+                description="Girilen iki kanal ID'sinin yerini değiştirip bağlar",
+                value="swap",
+            ),
+            discord.SelectOption(
+                label="Köprüyü Kapat & Odalardan Çık",
+                description="Aktif bağlantıyı sonlandırır",
+                value="stop",
+            ),
+        ],
     )
+    async def menu_sec(self, select: discord.ui.Select, interaction: discord.Interaction):
+        secim = select.values[0]
+
+        if secim == "swap":
+            self.alici_kanal_id, self.verici_kanal_id = self.verici_kanal_id, self.alici_kanal_id
+            embed = discord.Embed(
+                title="🔄 Kanal ID'leri Yer Değiştirildi",
+                color=discord.Color.blurple(),
+            )
+            embed.add_field(name="📥 Alıcı Bot Kanal ID", value=f"`{self.alici_kanal_id}`", inline=True)
+            embed.add_field(name="📤 Verici Bot Kanal ID", value=f"`{self.verici_kanal_id}`", inline=True)
+            await interaction.response.edit_message(embed=embed, view=self)
+            return
+
+        if secim == "stop":
+            for b in (bot_alici, bot_verici):
+                guild = b.get_guild(self.sunucu_id)
+                if guild and guild.voice_client:
+                    await guild.voice_client.disconnect()
+            aktif_kopruler.pop(self.sunucu_id, None)
+            await interaction.response.edit_message(
+                content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
+                embed=None,
+                view=None,
+            )
+            return
+
+        # secim == "normal" -> Odalara bağlan
+        await interaction.response.defer(ephemeral=True)
+
+        guild_alici = bot_alici.get_guild(self.sunucu_id)
+        guild_verici = bot_verici.get_guild(self.sunucu_id)
+
+        if not guild_alici or not guild_verici:
+            await interaction.followup.send(
+                "❌ İki bot da bu sunucuda bulunamadı. Botların sunucuya eklendiğinden emin ol.",
+                ephemeral=True,
+            )
+            return
+
+        alici_kanal = guild_alici.get_channel(self.alici_kanal_id)
+        verici_kanal = guild_verici.get_channel(self.verici_kanal_id)
+
+        if not isinstance(alici_kanal, discord.VoiceChannel) or not isinstance(verici_kanal, discord.VoiceChannel):
+            await interaction.followup.send(
+                "❌ Girilen ID'lerden biri geçerli bir ses kanalı ID'si değil veya bot kanalı göremiyor.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            if guild_alici.voice_client:
+                await guild_alici.voice_client.move_to(alici_kanal)
+            else:
+                await alici_kanal.connect()
+
+            if guild_verici.voice_client:
+                await guild_verici.voice_client.move_to(verici_kanal)
+            else:
+                await verici_kanal.connect()
+
+            aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
+
+            onay_embed = discord.Embed(
+                title="✅ Ses Köprüsü Bağlandı",
+                description="Seçilen kanal ID'leri üzerinden bağlantı kuruldu.",
+                color=discord.Color.green(),
+            )
+            onay_embed.add_field(name="📥 Alıcı Bot Kanalı", value=f"{alici_kanal.mention} (`{alici_kanal.id}`)", inline=False)
+            onay_embed.add_field(name="📤 Verici Bot Kanalı", value=f"{verici_kanal.mention} (`{verici_kanal.id}`)", inline=False)
+
+            await interaction.followup.send(embed=onay_embed, ephemeral=True)
+
+        except Exception as e:
+            await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{e}`", ephemeral=True)
 
 
-@bot_dinleyici.slash_command(name="kopru-kapat", description="Bu sunucudaki aktif ses köprüsünü kapatır.")
-async def kopru_kapat_cmd(ctx: discord.ApplicationContext):
-    if ctx.guild is None:
-        return
-    await kopru_kapat(ctx.guild.id)
-    await ctx.respond("Bu sunucudaki ses köprüsü kapatıldı.")
+class KopruModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Ses Köprüsü Kanal ID Girişi")
+
+        self.alici_input = discord.ui.InputText(
+            label="Alıcı botun kanal ID'si",
+            placeholder="Örn: 123456789012345678",
+            style=discord.InputTextStyle.short,
+            required=True,
+        )
+        self.verici_input = discord.ui.InputText(
+            label="Verici botun kanal ID'si",
+            placeholder="Örn: 987654321098765432",
+            style=discord.InputTextStyle.short,
+            required=True,
+        )
+
+        self.add_item(self.alici_input)
+        self.add_item(self.verici_input)
+
+    async def callback(self, interaction: discord.Interaction):
+        alici_raw = self.alici_input.value.strip()
+        verici_raw = self.verici_input.value.strip()
+
+        if not (alici_raw.isdigit() and verici_raw.isdigit()):
+            await interaction.response.send_message(
+                "❌ Kanal ID'leri sadece rakamlardan oluşmalıdır. Tekrar `/kopru-ac` yazıp dene.",
+                ephemeral=True,
+            )
+            return
+
+        alici_id = int(alici_raw)
+        verici_id = int(verici_raw)
+
+        menu_embed = discord.Embed(
+            title="🎛️ Köprü Kontrol Menüsü",
+            description="Aşağıdaki menüden eşleşmeyi kontrol edip bağlantıyı başlatabilir veya kapatabilirsin.",
+            color=discord.Color.gold(),
+        )
+        menu_embed.add_field(name="📥 Alıcı botun kanal ID'si", value=f"`{alici_id}`", inline=True)
+        menu_embed.add_field(name="📤 Verici botun kanal ID'si", value=f"`{verici_id}`", inline=True)
+
+        view = KopruKontrolView(
+            alici_kanal_id=alici_id,
+            verici_kanal_id=verici_id,
+            sunucu_id=interaction.guild_id,
+        )
+        await interaction.response.send_message(embed=menu_embed, view=view, ephemeral=True)
 
 
-@bot_dinleyici.slash_command(
-    name="bot-profil",
-    description="Botların bu sunucudaki adını veya global profilini günceller.",
-)
-async def bot_profil(
-    ctx: discord.ApplicationContext,
-    hedef_bot: discord.Option(str, "Hangi bot?", choices=["dinleyici", "yayinci"]),
-    sunucu_adi: discord.Option(str, "Bu sunucudaki görünen ad", required=False, default=None),
-    global_ad: discord.Option(str, "Botun genel kullanıcı adı (saatte max 2)", required=False, default=None),
-    avatar_url: discord.Option(str, "Yeni profil resmi URL'si", required=False, default=None),
-):
-    await ctx.defer(ephemeral=True)
-    aktif_bot = bot_dinleyici if hedef_bot == "dinleyici" else bot_yayinci
-
-    if sunucu_adi and ctx.guild:
-        me = ctx.guild.get_member(aktif_bot.user.id)
-        if me:
-            await me.edit(nick=sunucu_adi)
-
-    if global_ad:
-        await aktif_bot.user.edit(username=global_ad)
-
-    if avatar_url:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(avatar_url) as resp:
-                if resp.status == 200:
-                    img_bytes = await resp.read()
-                    await aktif_bot.user.edit(avatar=img_bytes)
-                else:
-                    await ctx.respond("Avatar görseli indirilemedi.", ephemeral=True)
-                    return
-
-    await ctx.respond("Profil ayarları güncellendi.", ephemeral=True)
+@bot_alici.slash_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+async def kopru_ac(ctx: discord.ApplicationContext):
+    await ctx.send_modal(KopruModal())
 
 
-@bot_dinleyici.event
+@bot_alici.event
 async def on_ready():
-    print(f"[Dinleyici] Aktif: {bot_dinleyici.user}")
+    print(f"[Alıcı] Aktif: {bot_alici.user}")
 
 
-@bot_yayinci.event
+@bot_verici.event
 async def on_ready():
-    print(f"[Yayıncı] Aktif: {bot_yayinci.user}")
+    print(f"[Yayıncı] Aktif: {bot_verici.user}")
 
 
 async def main():
-    if not TOKEN_DINLEYICI or not TOKEN_YAYINCI:
-        raise ValueError("TOKEN_1 ve TOKEN_2 ortam değişkenleri tanımlanmalı!")
-    await asyncio.gather(
-        bot_dinleyici.start(TOKEN_DINLEYICI),
-        bot_yayinci.start(TOKEN_YAYINCI),
-    )
+    import threading
+    threading.Thread(target=run_flask, daemon=True).start()
+
+    tasks = []
+    if TOKEN_1:
+        tasks.append(asyncio.create_task(bot_alici.start(TOKEN_1)))
+    if TOKEN_2:
+        tasks.append(asyncio.create_task(bot_verici.start(TOKEN_2)))
+
+    if tasks:
+        await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
-    threading.Thread(target=run_web, daemon=True).start()
     asyncio.run(main())
