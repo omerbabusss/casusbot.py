@@ -213,4 +213,28 @@ async def on_ready():
     print(f"[Yayıncı] Aktif: {bot_verici.user}")
 
 
-def start_bot_in_thread(bot_inst: commands.Bot,
+def start_bot_in_thread(bot_inst: commands.Bot, token: str):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(bot_inst.start(token))
+
+
+def main():
+    threading.Thread(target=run_flask, daemon=True).start()
+
+    threads = []
+    if TOKEN_1:
+        t1 = threading.Thread(target=start_bot_in_thread, args=(bot_alici, TOKEN_1), daemon=True)
+        t1.start()
+        threads.append(t1)
+    if TOKEN_2:
+        t2 = threading.Thread(target=start_bot_in_thread, args=(bot_verici, TOKEN_2), daemon=True)
+        t2.start()
+        threads.append(t2)
+
+    for t in threads:
+        t.join()
+
+
+if __name__ == "__main__":
+    main()
