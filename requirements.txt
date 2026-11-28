@@ -1,4 +1,5 @@
-py-cord[voice]>=2.6.0
-PyNaCl>=1.5.0
-Flask>=3.0.0
-aiohttp>=3.9.0
+py-cord
+flask
+PyNaCl
+discord-ext-voice-recv
+audioop-lts
