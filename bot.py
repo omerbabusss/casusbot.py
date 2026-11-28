@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 import discord
 from discord.ext import commands
 from flask import Flask
@@ -77,7 +78,10 @@ class KopruKontrolView(discord.ui.View):
             for b in (bot_alici, bot_verici):
                 guild = b.get_guild(self.sunucu_id)
                 if guild and guild.voice_client:
-                    await guild.voice_client.disconnect()
+                    fut = asyncio.run_coroutine_threadsafe(
+                        guild.voice_client.disconnect(), b.loop
+                    )
+                    fut.result(timeout=10)
             aktif_kopruler.pop(self.sunucu_id, None)
             await interaction.response.edit_message(
                 content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
@@ -86,7 +90,7 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        # secim == "normal" -> Odalara bağlan
+        # secim == "normal" -> Her botu kendi loop'unda ilgili odaya bağla
         await interaction.response.defer(ephemeral=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
@@ -109,16 +113,22 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        try:
-            if guild_alici.voice_client:
-                await guild_alici.voice_client.move_to(alici_kanal)
+        async def _bagla_bot(bot_inst: commands.Bot, guild_inst: discord.Guild, kanal: discord.VoiceChannel):
+            if guild_inst.voice_client:
+                await guild_inst.voice_client.move_to(kanal)
             else:
-                await alici_kanal.connect()
+                await kanal.connect()
 
-            if guild_verici.voice_client:
-                await guild_verici.voice_client.move_to(verici_kanal)
-            else:
-                await verici_kanal.connect()
+        try:
+            fut_alici = asyncio.run_coroutine_threadsafe(
+                _bagla_bot(bot_alici, guild_alici, alici_kanal), bot_alici.loop
+            )
+            fut_verici = asyncio.run_coroutine_threadsafe(
+                _bagla_bot(bot_verici, guild_verici, verici_kanal), bot_verici.loop
+            )
+
+            fut_alici.result(timeout=15)
+            fut_verici.result(timeout=15)
 
             aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
 
@@ -201,19 +211,28 @@ async def on_ready():
     print(f"[Yayıncı] Aktif: {bot_verici.user}")
 
 
-async def main():
-    import threading
+def start_bot_in_thread(bot_inst: commands.Bot, token: str):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(bot_inst.start(token))
+
+
+def main():
     threading.Thread(target=run_flask, daemon=True).start()
 
-    tasks = []
+    threads = []
     if TOKEN_1:
-        tasks.append(asyncio.create_task(bot_alici.start(TOKEN_1)))
+        t1 = threading.Thread(target=start_bot_in_thread, args=(bot_alici, TOKEN_1), daemon=True)
+        t1.start()
+        threads.append(t1)
     if TOKEN_2:
-        tasks.append(asyncio.create_task(bot_verici.start(TOKEN_2)))
+        t2 = threading.Thread(target=start_bot_in_thread, args=(bot_verici, TOKEN_2), daemon=True)
+        t2.start()
+        threads.append(t2)
 
-    if tasks:
-        await asyncio.gather(*tasks)
+    for t in threads:
+        t.join()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
