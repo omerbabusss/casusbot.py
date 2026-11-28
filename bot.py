@@ -25,8 +25,11 @@ intents = discord.Intents.default()
 intents.voice_states = True
 intents.guilds = True
 
-bot_alici = commands.Bot(command_prefix="!", intents=intents)
-bot_verici = commands.Bot(command_prefix="!", intents=intents)
+ANA_LOOP = asyncio.new_event_loop()
+asyncio.set_event_loop(ANA_LOOP)
+
+bot_alici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
+bot_verici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
 
 # Aktif köprüleri geçici tutmak için (kalıcı değil, ram üzerinde)
 aktif_kopruler = {}
@@ -89,7 +92,7 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        # secim == "normal" -> Aynı event loop içinde güvenli bağlantı
+        # secim == "normal" -> Ortak ANA_LOOP üzerinde güvenli ses bağlantısı
         await interaction.response.defer(ephemeral=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
@@ -145,9 +148,9 @@ class KopruKontrolView(discord.ui.View):
             await interaction.followup.send(embed=onay_embed, ephemeral=True)
 
         except asyncio.TimeoutError:
-            print("[KOPRU HATA] kanal.connect() 16 saniyede yanit vermedi (TimeoutError).", flush=True)
+            print("[KOPRU HATA] kanal.connect() zaman asimina ugradi.", flush=True)
             await interaction.followup.send(
-                "⚠️ Bağlantı zaman aşımına uğradı (`kanal.connect` yanıt vermedi). Render logundaki `[SES ADIM ...]` satırlarını kontrol edelim.",
+                "⚠️ Bağlantı zaman aşımına uğradı (`kanal.connect` yanıt vermedi).",
                 ephemeral=True,
             )
         except Exception as e:
@@ -227,12 +230,12 @@ async def main():
 
     tasks = []
     if TOKEN_1:
-        tasks.append(asyncio.create_task(bot_alici.start(TOKEN_1)))
+        tasks.append(ANA_LOOP.create_task(bot_alici.start(TOKEN_1)))
     else:
         print("[UYARI] TOKEN_1 ortam değişkeni bulunamadı!", flush=True)
 
     if TOKEN_2:
-        tasks.append(asyncio.create_task(bot_verici.start(TOKEN_2)))
+        tasks.append(ANA_LOOP.create_task(bot_verici.start(TOKEN_2)))
     else:
         print("[UYARI] TOKEN_2 ortam değişkeni bulunamadı!", flush=True)
 
@@ -241,4 +244,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        ANA_LOOP.run_until_complete(main())
+    finally:
+        ANA_LOOP.close()
