@@ -1,5 +1,4 @@
 py-cord==2.6.1
 flask
 PyNaCl
-discord-ext-voice-recv
 audioop-lts
