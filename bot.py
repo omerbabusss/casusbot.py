@@ -115,9 +115,9 @@ class KopruKontrolView(discord.ui.View):
 
         async def _bagla_bot(bot_inst: commands.Bot, guild_inst: discord.Guild, kanal: discord.VoiceChannel):
             if guild_inst.voice_client:
-                await guild_inst.voice_client.move_to(kanal)
+                await guild_inst.voice_client.move_to(kanal, timeout=10.0)
             else:
-                await kanal.connect()
+                await kanal.connect(timeout=10.0, reconnect=True)
 
         try:
             fut_alici = asyncio.run_coroutine_threadsafe(
@@ -127,8 +127,8 @@ class KopruKontrolView(discord.ui.View):
                 _bagla_bot(bot_verici, guild_verici, verici_kanal), bot_verici.loop
             )
 
-            fut_alici.result(timeout=15)
-            fut_verici.result(timeout=15)
+            fut_alici.result(timeout=12)
+            fut_verici.result(timeout=12)
 
             aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
 
@@ -143,7 +143,9 @@ class KopruKontrolView(discord.ui.View):
             await interaction.followup.send(embed=onay_embed, ephemeral=True)
 
         except Exception as e:
-            await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{e}`", ephemeral=True)
+            hata_detay = f"{type(e).__name__}: {repr(e)}"
+            print(f"[KOPRU HATA] {hata_detay}", flush=True)
+            await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
 
 
 class KopruModal(discord.ui.Modal):
@@ -211,28 +213,4 @@ async def on_ready():
     print(f"[Yayıncı] Aktif: {bot_verici.user}")
 
 
-def start_bot_in_thread(bot_inst: commands.Bot, token: str):
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(bot_inst.start(token))
-
-
-def main():
-    threading.Thread(target=run_flask, daemon=True).start()
-
-    threads = []
-    if TOKEN_1:
-        t1 = threading.Thread(target=start_bot_in_thread, args=(bot_alici, TOKEN_1), daemon=True)
-        t1.start()
-        threads.append(t1)
-    if TOKEN_2:
-        t2 = threading.Thread(target=start_bot_in_thread, args=(bot_verici, TOKEN_2), daemon=True)
-        t2.start()
-        threads.append(t2)
-
-    for t in threads:
-        t.join()
-
-
-if __name__ == "__main__":
-    main()
+def start_bot_in_thread(bot_inst: commands.Bot,
