@@ -140,8 +140,9 @@ FRAME_MS = 20              # Discord'un ses kare suresi
 FRAME_BYTES = ORNEKLEME * KANAL_SAYISI * ORNEK_BOYUTU * FRAME_MS // 1000  # 3840
 SESSIZ_FRAME = b"\x00" * FRAME_BYTES
 
-MAKS_TAMPON = FRAME_BYTES * 8   # konusmaci basina ~160 ms; gecikme birikmesini engeller
-TAMPON_OMRU = 2.0               # sesi kesilen konusmaciyi bu sure sonra unut
+MAKS_TAMPON = FRAME_BYTES * 16  # konusmaci basina ~320 ms; jitteri yutar, gecikmeyi sinirli tutar
+JITTER_BOSLUK = 0.06            # bu kadar ses gelmezse konusma bitti sayilir
+TAMPON_OMRU = 4.0               # sesi kesilen konusmaciyi bu sure sonra unut
 YENIDEN_DENEME_SINIRI = 5
 
 # ------------------------------------------------------------ web sunucusu
@@ -163,7 +164,12 @@ def run_flask() -> None:
 
 
 def _karistir(hedef: bytes, eklenecek: bytes) -> bytes:
-    """Iki PCM karesini toplar (doyumlu), boylece ayni anda konusanlar duyulur."""
+    """Iki PCM karesini toplar; tasarsa kirpmak yerine tum kareyi kisar.
+
+    Eski surum 32767'de sert kirpiyordu: iki-uc kisi ayni anda konusunca
+    ses surekli tavana vurup cizirti/patlama yapiyordu. Simdi tepe noktasi
+    olculuyor ve sadece tasan kareler oransal olarak kisiliyor (limiter).
+    """
     adet = min(len(hedef), len(eklenecek)) // 2
     if adet <= 0:
         return hedef
@@ -171,15 +177,33 @@ def _karistir(hedef: bytes, eklenecek: bytes) -> bytes:
     sol.frombytes(hedef[: adet * 2])
     sag = array("h")
     sag.frombytes(eklenecek[: adet * 2])
-    for i in range(adet):
-        toplam = sol[i] + sag[i]
-        if toplam > 32767:
-            sol[i] = 32767
-        elif toplam < -32768:
-            sol[i] = -32768
-        else:
-            sol[i] = toplam
-    return sol.tobytes()
+    # Toplamlar gecici listede tutulur: 32767'yi asan deger array('h') icine
+    # yazilamaz, once kisip sonra yazmak gerekir.
+    toplam = [sol[i] + sag[i] for i in range(adet)]
+    tepe = max(max(toplam), -min(toplam))
+    if tepe > 32000:
+        olcek = 32000 / tepe
+        toplam = [int(t * olcek) for t in toplam]
+    return array("h", toplam).tobytes()
+
+
+def _yumusat(parca: bytes, *, giris: bool, ms: int = 3) -> bytes:
+    """Karenin basina/sonuna 3 ms fade koyar.
+
+    Konusmaci baslayinca ya da kesilince ses sifirdan sifira atlamadigi icin
+    'pit pit' patlama sesleri duyulmaz.
+    """
+    adet = len(parca) // 2
+    n = min(adet, ORNEKLEME * KANAL_SAYISI * ms // 1000)
+    if n <= 0:
+        return parca
+    dizi = array("h")
+    dizi.frombytes(parca[: adet * 2])
+    for k in range(n):
+        i = k if giris else adet - n + k
+        g = (k + 1) / n if giris else (n - k) / n
+        dizi[i] = int(dizi[i] * g)
+    return dizi.tobytes()
 
 
 class KopruKaynagi(discord.AudioSource):
@@ -196,6 +220,7 @@ class KopruKaynagi(discord.AudioSource):
         self._kilit = threading.Lock()
         self._tamponlar: dict[int, bytearray] = {}
         self._son_paket: dict[int, float] = {}
+        self._yeni: set[int] = set()      # yeni konusmaya baslayanlar (fade-in icin)
         self._aktif = True
         self._paket = 0
         self._son_log = 0.0
@@ -209,6 +234,7 @@ class KopruKaynagi(discord.AudioSource):
             tampon = self._tamponlar.get(kullanici_id)
             if tampon is None:
                 tampon = self._tamponlar[kullanici_id] = bytearray()
+                self._yeni.add(kullanici_id)
             tampon.extend(pcm)
             self._son_paket[kullanici_id] = simdi
             if len(tampon) > MAKS_TAMPON:
@@ -235,13 +261,28 @@ class KopruKaynagi(discord.AudioSource):
         karisim: bytes | None = None
         with self._kilit:
             for kullanici_id, tampon in list(self._tamponlar.items()):
-                if len(tampon) < FRAME_BYTES:
-                    if not tampon and simdi - self._son_paket.get(kullanici_id, simdi) > TAMPON_OMRU:
+                if len(tampon) == 0:
+                    if simdi - self._son_paket.get(kullanici_id, simdi) > TAMPON_OMRU:
                         self._tamponlar.pop(kullanici_id, None)
                         self._son_paket.pop(kullanici_id, None)
+                        self._yeni.discard(kullanici_id)
                     continue
-                parca = bytes(tampon[:FRAME_BYTES])
-                del tampon[:FRAME_BYTES]
+                if len(tampon) >= FRAME_BYTES:
+                    parca = bytes(tampon[:FRAME_BYTES])
+                    del tampon[:FRAME_BYTES]
+                    if kullanici_id in self._yeni:
+                        self._yeni.discard(kullanici_id)
+                        parca = _yumusat(parca, giris=True)
+                elif (simdi - self._son_paket.get(kullanici_id, simdi)) > JITTER_BOSLUK:
+                    # Konusma bitti/ara verdi: kalan kismi sessizlikle tamamla,
+                    # yoksa kelime sonlari hep kesik kaliyordu.
+                    parca = bytes(tampon)
+                    del tampon[:]
+                    self._yeni.discard(kullanici_id)
+                    parca = _yumusat(parca, giris=False, ms=4)
+                    parca += b"\x00" * (FRAME_BYTES - len(parca))
+                else:
+                    continue
                 karisim = parca if karisim is None else _karistir(karisim, parca)
         return karisim if karisim is not None else SESSIZ_FRAME
 
@@ -253,6 +294,7 @@ class KopruKaynagi(discord.AudioSource):
         with self._kilit:
             self._tamponlar.clear()
             self._son_paket.clear()
+            self._yeni.clear()
 
 
 if voice_recv is not None:
@@ -706,6 +748,7 @@ async def _bildir(
                 kullanici = await bot_alici.fetch_user(kopru.sahip_id)
             except Exception as exc:
                 log.info("[%s] sahip bulunamadi: %s", kopru.sunucu_id, exc)
+
         if kullanici is not None:
             try:
                 await kullanici.send(content=metin, embed=embed, view=view)
