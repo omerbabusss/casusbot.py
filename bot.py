@@ -4,7 +4,6 @@ import threading
 import time
 import traceback
 import discord
-from discord import app_commands
 from discord.ext import commands
 from flask import Flask
 
@@ -204,18 +203,10 @@ async def _ses_aktarimini_durdur(sunucu_id: int):
         kaynak.cleanup()
 
 
-class KopruKontrolView(discord.ui.View):
-    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
-        super().__init__(timeout=300)
-        self.alici_kanal_id = alici_kanal_id
-        self.verici_kanal_id = verici_kanal_id
-        self.sunucu_id = sunucu_id
-
-    @discord.ui.select(
-        placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
-        min_values=1,
-        max_values=1,
-        options=[
+class KopruMenuSelect(discord.ui.Select):
+    def __init__(self, parent_view: "KopruKontrolView"):
+        self.parent_view = parent_view
+        options = [
             discord.SelectOption(
                 label="Alıcı -> Verici (Standart)",
                 description="Alıcı bot kaynak odada, Verici bot hedef odada bağlanır",
@@ -231,10 +222,29 @@ class KopruKontrolView(discord.ui.View):
                 description="Aktif bağlantıyı sonlandırır",
                 value="stop",
             ),
-        ],
-    )
-    async def menu_sec(self, select: discord.ui.Select, interaction: discord.Interaction):
+        ]
+        super().__init__(
+            placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.parent_view.menu_sec(interaction, self)
+
+
+class KopruKontrolView(discord.ui.View):
+    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
+        super().__init__(timeout=300)
+        self.alici_kanal_id = alici_kanal_id
+        self.verici_kanal_id = verici_kanal_id
+        self.sunucu_id = sunucu_id
+        self.add_item(KopruMenuSelect(self))
+
+    async def menu_sec(self, interaction: discord.Interaction, select: discord.ui.Select):
         secim = select.values[0]
+        print(f"[MENU SECIM - {self.sunucu_id}] secim={secim} alici={self.alici_kanal_id} verici={self.verici_kanal_id}", flush=True)
 
         if secim == "swap":
             self.alici_kanal_id, self.verici_kanal_id = self.verici_kanal_id, self.alici_kanal_id
@@ -262,7 +272,11 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+        except Exception as exc:
+            print(f"[DEFER UYARI - {self.sunucu_id}] {type(exc).__name__}: {exc}", flush=True)
 
         guild_alici = bot_alici.get_guild(self.sunucu_id)
         guild_verici = bot_verici.get_guild(self.sunucu_id)
@@ -351,7 +365,10 @@ class KopruKontrolView(discord.ui.View):
             hata_detay = f"{type(e).__name__}: {repr(e)}"
             print(f"[KOPRU HATA] {hata_detay}", flush=True)
             traceback.print_exc()
-            await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
+            try:
+                await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
+            except Exception:
+                pass
 
 
 class KopruModal(discord.ui.Modal, title="Ses Köprüsü Kanal ID Girişi"):
