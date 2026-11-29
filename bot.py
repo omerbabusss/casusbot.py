@@ -4,6 +4,7 @@ import threading
 import time
 import traceback
 import discord
+from discord import app_commands
 from discord.ext import commands
 from flask import Flask
 
@@ -353,27 +354,21 @@ class KopruKontrolView(discord.ui.View):
             await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
 
 
-class KopruModal(discord.ui.Modal):
-    def __init__(self):
-        super().__init__(title="Ses Köprüsü Kanal ID Girişi")
+class KopruModal(discord.ui.Modal, title="Ses Köprüsü Kanal ID Girişi"):
+    alici_input = discord.ui.TextInput(
+        label="Alıcı botun kanal ID'si",
+        placeholder="Örn: 123456789012345678",
+        style=discord.TextStyle.short,
+        required=True,
+    )
+    verici_input = discord.ui.TextInput(
+        label="Verici botun kanal ID'si",
+        placeholder="Örn: 987654321098765432",
+        style=discord.TextStyle.short,
+        required=True,
+    )
 
-        self.alici_input = discord.ui.InputText(
-            label="Alıcı botun kanal ID'si",
-            placeholder="Örn: 123456789012345678",
-            style=discord.InputTextStyle.short,
-            required=True,
-        )
-        self.verici_input = discord.ui.InputText(
-            label="Verici botun kanal ID'si",
-            placeholder="Örn: 987654321098765432",
-            style=discord.InputTextStyle.short,
-            required=True,
-        )
-
-        self.add_item(self.alici_input)
-        self.add_item(self.verici_input)
-
-    async def callback(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction):
         alici_raw = self.alici_input.value.strip()
         verici_raw = self.verici_input.value.strip()
 
@@ -403,53 +398,26 @@ class KopruModal(discord.ui.Modal):
         await interaction.response.send_message(embed=menu_embed, view=view, ephemeral=True)
 
 
-async def _kopru_ac_islemi(ctx):
-    if hasattr(ctx, "send_modal"):
-        await ctx.send_modal(KopruModal())
-    elif hasattr(ctx, "response") and hasattr(ctx.response, "send_modal"):
-        await ctx.response.send_modal(KopruModal())
+async def _kopru_ac_islemi(interaction: discord.Interaction):
+    await interaction.response.send_modal(KopruModal())
 
 
-async def kopru_ac_callback(ctx):
-    await _kopru_ac_islemi(ctx)
-
-
-def _slash_komut_ekle():
-    if hasattr(bot_alici, "application_command"):
-        @bot_alici.application_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
-        async def kopru_ac_app(ctx):
-            await _kopru_ac_islemi(ctx)
-        return
-
-    if hasattr(bot_alici, "slash_command"):
-        @bot_alici.slash_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
-        async def kopru_ac_slash(ctx):
-            await _kopru_ac_islemi(ctx)
-        return
-
-    try:
-        from discord import app_commands
-        tree = app_commands.CommandTree(bot_alici)
-
-        @tree.command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
-        async def kopru_ac_tree(interaction: discord.Interaction):
-            await _kopru_ac_islemi(interaction)
-
-        bot_alici._kopru_tree = tree
-    except Exception as exc:
-        print(f"[KOMUT UYARI] Slash komut eklenemedi: {type(exc).__name__}: {exc}", flush=True)
-
-
-_slash_komut_ekle()
+if hasattr(bot_alici, "tree") and bot_alici.tree is not None:
+    @bot_alici.tree.command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+    async def kopru_ac(interaction: discord.Interaction):
+        await _kopru_ac_islemi(interaction)
+else:
+    @bot_alici.command(name="kopru-ac")
+    async def kopru_ac_prefix(ctx):
+        await _kopru_ac_islemi(ctx)
 
 
 @bot_alici.event
 async def on_ready():
-    tree = getattr(bot_alici, "_kopru_tree", None)
-    if tree is not None:
+    if hasattr(bot_alici, "tree") and bot_alici.tree is not None:
         try:
-            await tree.sync()
-            print("[KOMUT] /kopru-ac tree senkronize edildi.", flush=True)
+            await bot_alici.tree.sync()
+            print("[KOMUT] /kopru-ac senkronize edildi.", flush=True)
         except Exception as exc:
             print(f"[KOMUT SYNC HATA] {type(exc).__name__}: {exc}", flush=True)
     print(f"[Alıcı] Aktif: {bot_alici.user}", flush=True)
