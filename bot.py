@@ -1,10 +1,16 @@
 import asyncio
 import os
 import threading
+import time
 import traceback
 import discord
 from discord.ext import commands
 from flask import Flask
+
+try:
+    from discord.ext import voice_recv
+except Exception:
+    voice_recv = None
 
 # --- FLASK WEB SUNUCUSU (UptimeRobot için) ---
 app = Flask(__name__)
@@ -32,6 +38,169 @@ bot_alici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
 bot_verici = commands.Bot(command_prefix="!", intents=intents, loop=ANA_LOOP)
 
 aktif_kopruler = {}
+ses_kuyruklari = {}
+
+
+class KopruSesKaynagi(discord.AudioSource):
+    """Alıcı bottan gelen PCM ses verilerini kuyruktan okuyup verici bota aktarır."""
+
+    def __init__(self, sunucu_id: int, loop: asyncio.AbstractEventLoop):
+        super().__init__()
+        self.sunucu_id = sunucu_id
+        self.loop = loop
+        self.kuyruk: asyncio.Queue[bytes] = asyncio.Queue(maxsize=300)
+        self.tampon = bytearray()
+        self.frame_boyutu = 3840  # 20ms stereo 48kHz 16-bit PCM
+        self._paket_sayisi = 0
+        self._son_log = 0.0
+
+    def pcm_ekle(self, pcm_data: bytes):
+        if not pcm_data:
+            return
+        self._paket_sayisi += 1
+        now = time.monotonic()
+        if now - self._son_log >= 3.0:
+            self._son_log = now
+            print(
+                f"[SES AKIS - {self.sunucu_id}] Ses aktariliyor (paket={self._paket_sayisi}, kuyruk={self.kuyruk.qsize()})",
+                flush=True,
+            )
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._kuyruga_koy(pcm_data), self.loop)
+            fut.result(timeout=0.03)
+        except Exception:
+            pass
+
+    async def _kuyruga_koy(self, pcm_data: bytes):
+        if self.kuyruk.full():
+            try:
+                self.kuyruk.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        await self.kuyruk.put(pcm_data)
+
+    def read(self) -> bytes:
+        while len(self.tampon) < self.frame_boyutu:
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self.kuyruk.get(), self.loop)
+                parca = fut.result(timeout=0.02)
+                if parca:
+                    self.tampon.extend(parca)
+            except Exception:
+                return b"\x00" * self.frame_boyutu
+
+        cikti = bytes(self.tampon[: self.frame_boyutu])
+        del self.tampon[: self.frame_boyutu]
+        return cikti
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self):
+        self.tampon.clear()
+
+
+if voice_recv is not None:
+    class KopruDinleyiciSink(voice_recv.AudioSink):
+        """Alıcı ses odasında konuşan kullanıcıların sesini yakalar."""
+
+        def __init__(self, kaynak: KopruSesKaynagi, alici_bot_id: int | None, sunucu_id: int):
+            super().__init__()
+            self.kaynak = kaynak
+            self.alici_bot_id = alici_bot_id
+            self.sunucu_id = sunucu_id
+            self._ilk_konusan_loglandi = False
+
+        def wants_opus(self) -> bool:
+            return False
+
+        def write(self, user, data):
+            if not user or getattr(user, "bot", False):
+                return
+            user_id = getattr(user, "id", None)
+            if self.alici_bot_id and user_id == self.alici_bot_id:
+                return
+
+            pcm = getattr(data, "pcm", None)
+            if pcm:
+                if not self._ilk_konusan_loglandi:
+                    self._ilk_konusan_loglandi = True
+                    print(
+                        f"[SES AKIS - {self.sunucu_id}] Konusan algilandi: {getattr(user, 'name', user_id)} (pcm={len(pcm)})",
+                        flush=True,
+                    )
+                self.kaynak.pcm_ekle(pcm)
+
+        def cleanup(self):
+            pass
+
+
+async def _ses_aktarimini_baslat(
+    sunucu_id: int,
+    vc_alici: discord.VoiceClient,
+    vc_verici: discord.VoiceClient,
+):
+    """Mevcut bağlantıyı bozmadan dinleme ve verici oynatmayı başlatır."""
+    eski_kaynak = ses_kuyruklari.pop(sunucu_id, None)
+    if eski_kaynak:
+        eski_kaynak.cleanup()
+
+    kaynak = KopruSesKaynagi(sunucu_id=sunucu_id, loop=ANA_LOOP)
+    ses_kuyruklari[sunucu_id] = kaynak
+
+    try:
+        if vc_verici and vc_verici.is_connected():
+            if vc_verici.is_playing():
+                vc_verici.stop()
+
+            def _oynatma_bitti(err):
+                if err:
+                    print(f"[SES AKIS HATA - {sunucu_id}] Verici oynatma hatasi: {type(err).__name__}: {err}", flush=True)
+
+            vc_verici.play(kaynak, after=_oynatma_bitti)
+            print(f"[SES AKIS - {sunucu_id}] Verici oynatma hazir.", flush=True)
+    except Exception as exc:
+        print(f"[SES AKIS HATA - {sunucu_id}] Verici oynatma baslatilamadi: {type(exc).__name__}: {exc}", flush=True)
+
+    if voice_recv is not None and isinstance(vc_alici, voice_recv.VoiceRecvClient):
+        try:
+            if getattr(vc_alici, "is_listening", lambda: False)():
+                vc_alici.stop_listening()
+            sink = KopruDinleyiciSink(
+                kaynak=kaynak,
+                alici_bot_id=bot_alici.user.id if bot_alici.user else None,
+                sunucu_id=sunucu_id,
+            )
+            vc_alici.listen(sink)
+            print(f"[SES AKIS - {sunucu_id}] Alici ses dinleme aktif!", flush=True)
+        except Exception as exc:
+            print(f"[SES AKIS UYARI - {sunucu_id}] Dinleme baslatilamadi: {type(exc).__name__}: {exc}", flush=True)
+    else:
+        print(
+            f"[SES AKIS BILGI - {sunucu_id}] VoiceRecvClient aktif degil (alici_vc={type(vc_alici).__name__}).",
+            flush=True,
+        )
+
+
+async def _ses_aktarimini_durdur(sunucu_id: int):
+    for b in (bot_alici, bot_verici):
+        guild = b.get_guild(sunucu_id)
+        if guild and guild.voice_client:
+            vc = guild.voice_client
+            if hasattr(vc, "is_listening") and vc.is_listening():
+                try:
+                    vc.stop_listening()
+                except Exception:
+                    pass
+            if vc.is_playing():
+                try:
+                    vc.stop()
+                except Exception:
+                    pass
+
+    kaynak = ses_kuyruklari.pop(sunucu_id, None)
+    if kaynak:
+        kaynak.cleanup()
 
 
 class KopruKontrolView(discord.ui.View):
@@ -78,6 +247,7 @@ class KopruKontrolView(discord.ui.View):
             return
 
         if secim == "stop":
+            await _ses_aktarimini_durdur(self.sunucu_id)
             for etiket, b in (("ALICI", bot_alici), ("VERICI", bot_verici)):
                 guild = b.get_guild(self.sunucu_id)
                 if guild and guild.voice_client:
@@ -113,7 +283,12 @@ class KopruKontrolView(discord.ui.View):
             )
             return
 
-        async def _bagla_tek_bot(guild_inst: discord.Guild, kanal: discord.VoiceChannel, etiket: str):
+        async def _bagla_tek_bot(
+            guild_inst: discord.Guild,
+            kanal: discord.VoiceChannel,
+            etiket: str,
+            dinleyici_mi: bool = False,
+        ):
             print(f"[SES ADIM - {etiket}] Kanal {kanal.id} ({kanal.name}) kontrol ediliyor...", flush=True)
             if guild_inst.voice_client:
                 if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
@@ -123,6 +298,17 @@ class KopruKontrolView(discord.ui.View):
                 await guild_inst.voice_client.disconnect(force=True)
 
             print(f"[SES ADIM - {etiket}] kanal.connect() baslatiliyor...", flush=True)
+            if dinleyici_mi and voice_recv is not None:
+                try:
+                    vc = await asyncio.wait_for(
+                        kanal.connect(cls=voice_recv.VoiceRecvClient, timeout=15.0, reconnect=True),
+                        timeout=16.0,
+                    )
+                    print(f"[SES ADIM - {etiket}] Baglandi (VoiceRecvClient)! is_connected={vc.is_connected()}", flush=True)
+                    return vc
+                except Exception as exc:
+                    print(f"[SES ADIM UYARI - {etiket}] VoiceRecvClient baglanamadi ({type(exc).__name__}), standart baglanti deneniyor...", flush=True)
+
             vc = await asyncio.wait_for(
                 kanal.connect(timeout=15.0, reconnect=True),
                 timeout=16.0,
@@ -131,14 +317,17 @@ class KopruKontrolView(discord.ui.View):
             return vc
 
         try:
-            await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI")
-            await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI")
+            vc_alici = await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI", dinleyici_mi=True)
+            vc_verici = await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI", dinleyici_mi=False)
+
+            if vc_alici and vc_verici:
+                await _ses_aktarimini_baslat(self.sunucu_id, vc_alici, vc_verici)
 
             aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
 
             onay_embed = discord.Embed(
                 title="✅ Ses Köprüsü Bağlandı",
-                description="Seçilen kanal ID'leri üzerinden bağlantı kuruldu.",
+                description="Seçilen kanal ID'leri üzerinden bağlantı ve ses aktarımı kuruldu.",
                 color=discord.Color.green(),
             )
             onay_embed.add_field(name="📥 Alıcı Bot Kanalı", value=f"{alici_kanal.mention} (`{alici_kanal.id}`)", inline=False)
