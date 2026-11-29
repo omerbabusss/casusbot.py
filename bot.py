@@ -20,6 +20,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from array import array
@@ -36,23 +39,89 @@ except Exception as _exc:  # kurulum eksikse anlasilir bir hata verelim
 else:
     _VOICE_RECV_HATASI = None
 
-try:
-    import imageio_ffmpeg
-    import yt_dlp
-
-    MUZIK_FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-    _MUZIK_HATASI: Exception | None = None
-except Exception as _exc:  # muzik paketleri yoksa bot yine de calissin
-    imageio_ffmpeg = None
-    yt_dlp = None
-    MUZIK_FFMPEG = None
-    _MUZIK_HATASI = _exc
+# Muzik altyapisi tembel yuklenir: paket eksikse bot yine acilir, ilk muzik
+# isteginde eksik paket pip ile kurulur (Render'da requirements guncellenmemis
+# olsa bile muzik calisir).
+yt_dlp = None
+MUZIK_FFMPEG: str | None = None
+_MUZIK_HATASI: Exception | None = None
+_muzik_kilit = threading.RLock()
+_muzik_pip_denendi = False
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 log = logging.getLogger("kopru")
+
+
+def _muzik_hazirla(*, kur: bool = True) -> bool:
+    """yt-dlp ve ffmpeg ikilisini hazirlar; eksikse pip ile kurmayi dener."""
+    global yt_dlp, MUZIK_FFMPEG, _MUZIK_HATASI, _muzik_pip_denendi
+
+    with _muzik_kilit:
+        if yt_dlp is not None and MUZIK_FFMPEG:
+            return True
+
+        eksik: list[str] = []
+
+        if yt_dlp is None:
+            sys.modules.pop("yt_dlp", None)
+            try:
+                import yt_dlp as _ytdlp
+            except Exception as exc:
+                _MUZIK_HATASI = exc
+                eksik.append("yt-dlp>=2024.3.10")
+            else:
+                yt_dlp = _ytdlp
+
+        if not MUZIK_FFMPEG:
+            sys.modules.pop("imageio_ffmpeg", None)
+            try:
+                import imageio_ffmpeg as _iff
+
+                MUZIK_FFMPEG = _iff.get_ffmpeg_exe()
+            except Exception as exc:
+                _MUZIK_HATASI = exc
+                eksik.append("imageio-ffmpeg>=0.4.9")
+
+        if not MUZIK_FFMPEG:
+            # Sunucuda sistem ffmpeg'i varsa paket kurmaya gerek yok.
+            MUZIK_FFMPEG = shutil.which("ffmpeg")
+
+        if yt_dlp is not None and MUZIK_FFMPEG:
+            log.info("muzik hazir, ffmpeg: %s", MUZIK_FFMPEG)
+            return True
+
+        if not kur or not eksik or _muzik_pip_denendi:
+            return False
+        _muzik_pip_denendi = True
+
+        log.info("muzik paketleri eksik (%s), kuruluyor: %s", _MUZIK_HATASI, ", ".join(eksik))
+        try:
+            sonuc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", *eksik],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except Exception as exc:
+            log.warning("muzik paketleri kurulamadi: %s", exc)
+            return False
+
+        if sonuc.returncode != 0:
+            log.warning(
+                "muzik paketleri kurulamadi (pip=%s): %s",
+                sonuc.returncode,
+                (sonuc.stderr or "").strip()[-400:],
+            )
+            return False
+
+        log.info("muzik paketleri kuruldu, tekrar deneniyor...")
+        sys.modules.pop("yt_dlp", None)
+        sys.modules.pop("imageio_ffmpeg", None)
+        return _muzik_hazirla(kur=False)
+
 
 # ------------------------------------------------------------------ ayarlar
 
@@ -240,7 +309,7 @@ def _ses_bul(arama: str) -> tuple[str, str]:
 
     yt-dlp bloklayan bir islem oldugu icin cagiran taraf thread'e atar.
     """
-    if yt_dlp is None:
+    if not _muzik_hazirla() or yt_dlp is None:
         raise RuntimeError(f"Muzik paketleri kurulu degil: {_MUZIK_HATASI}")
 
     temel = {
@@ -303,15 +372,16 @@ def _muzik_durdur(sunucu_id: int) -> None:
 async def _muzik_cal(
     guild: discord.Guild, kanal: discord.VoiceChannel, arama: str
 ) -> Muzik:
-    if MUZIK_FFMPEG is None:
+    if not await asyncio.to_thread(_muzik_hazirla):
         raise RuntimeError(f"Muzik altyapisi eksik: {_MUZIK_HATASI}")
+    ffmpeg = MUZIK_FFMPEG
 
     adres, baslik = await asyncio.to_thread(_ses_bul, arama)
     vc = await _kanala_baglan(guild, kanal, dinleyici=True)
 
     kaynak = discord.FFmpegPCMAudio(
         adres,
-        executable=MUZIK_FFMPEG,
+        executable=ffmpeg,
         before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
         options="-vn",
     )
@@ -584,7 +654,13 @@ async def kopruyu_kapat(kopru: Kopru, *, odalardan_cik: bool = True) -> None:
     KOPRULER.pop(kopru.sunucu_id, None)
 
 
-async def _bildir(kopru: Kopru, metin: str) -> None:
+async def _bildir(
+    kopru: Kopru,
+    metin: str,
+    *,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+) -> None:
     """Sahibine once DM'den haber verir; DM kapaliysa gizli mesaja duser."""
     if kopru.sahip_id:
         kullanici = None
@@ -599,7 +675,7 @@ async def _bildir(kopru: Kopru, metin: str) -> None:
                 log.info("[%s] sahip bulunamadi: %s", kopru.sunucu_id, exc)
         if kullanici is not None:
             try:
-                await kullanici.send(metin)
+                await kullanici.send(content=metin, embed=embed, view=view)
                 log.info("[%s] bildirim DM ile gonderildi.", kopru.sunucu_id)
                 return
             except Exception as exc:
@@ -608,7 +684,12 @@ async def _bildir(kopru: Kopru, metin: str) -> None:
     etkilesim = kopru.panel_etkilesimi
     if etkilesim is not None:
         try:
-            await etkilesim.followup.send(metin, ephemeral=True)
+            await etkilesim.followup.send(
+                metin,
+                embed=embed,
+                view=view,
+                ephemeral=getattr(etkilesim, "guild", None) is not None,
+            )
             return
         except Exception as exc:
             log.info("[%s] gizli bildirim de gonderilemedi: %s", kopru.sunucu_id, exc)
@@ -619,7 +700,15 @@ async def _otomatik_durdur(kopru: Kopru, uye: discord.Member) -> None:
     ad = getattr(uye, "display_name", None) or getattr(uye, "name", "biri")
     log.info("[%s] odaya %s geldi, kopru otomatik durduruldu.", kopru.sunucu_id, ad)
     await kopruyu_kapat(kopru)
-    await _bildir(kopru, f"⏸️ **Müzik durduruldu.** Odaya **{ad}** geldi.")
+
+    sahip_id = kopru.sahip_id or 0
+    panel = DMPanelView(kopru.sunucu_id, sahip_id) if sahip_id else None
+    await _bildir(
+        kopru,
+        f"⏸️ **Müzik durduruldu.**\nOdaya **{ad}** geldi, yayın otomatik kapandı.",
+        embed=_dm_panel_embed(kopru.sunucu_id),
+        view=panel,
+    )
 
 
 async def _vericiyi_ayir(kopru: Kopru, sebep: str) -> None:
@@ -764,6 +853,43 @@ def _panel_embed(guild_id: int) -> discord.Embed:
     embed.set_footer(
         text="Müziği Başlat = yayını aç · Müziği Durdur = yayını kapat · Bu panel sadece sana görünür"
     )
+    return embed
+
+
+async def _gizli_yanit(interaction: discord.Interaction, metin: str) -> None:
+    """DM'de ephemeral mesaj olmadigi icin orada normal mesaj gonderir."""
+    await interaction.response.send_message(
+        metin, ephemeral=interaction.guild is not None
+    )
+
+
+def _dm_panel_embed(guild_id: int, *, sifre_gerekli: bool = True) -> discord.Embed:
+    """DM'den gelen muzik panelinin durum karti."""
+    ayar = SON_AYARLAR.get(guild_id) or {}
+    kopru = KOPRULER.get(guild_id)
+    acik = kopru is not None and kopru.aktif
+
+    if acik:
+        durum = "Durum: **müzik çalıyor** ▶️"
+    elif sifre_gerekli:
+        durum = "Durum: **müzik durdu** ⏸️\nDevam etmek için önce şifreni gir."
+    else:
+        durum = "Durum: **müzik durdu** ⏸️\nŞifre doğru ✅ — **Müziği Başlat**'a bas."
+
+    embed = discord.Embed(
+        title="🎚️ Müzik Paneli",
+        description=durum,
+        color=discord.Color.green() if acik else discord.Color.dark_grey(),
+    )
+    if ayar.get("alici"):
+        embed.add_field(
+            name="🎧 Alıcı oda", value=_kanal_adi(guild_id, ayar["alici"]), inline=True
+        )
+    if ayar.get("verici"):
+        embed.add_field(
+            name="🔊 Verici oda", value=_kanal_adi(guild_id, ayar["verici"]), inline=True
+        )
+    embed.set_footer(text="1) Şifre → 2) Müziği Başlat")
     return embed
 
 
@@ -1021,28 +1147,22 @@ class MuzikPanelView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.sahip_id:
-            await interaction.response.send_message(
-                "Bu panel başkasına ait.", ephemeral=True
-            )
+            await _gizli_yanit(interaction, "Bu panel başkasına ait.")
             return False
         return True
 
     async def _secildi(self, interaction: discord.Interaction) -> None:
         degerler = (interaction.data or {}).get("values") or []
-        if not degerler or interaction.guild_id is None:
+        if not degerler:
             return
 
         if degerler[0] == "baslat":
             kopru = KOPRULER.get(self.guild_id)
             if kopru is not None and kopru.aktif:
-                await interaction.response.send_message(
-                    "ℹ️ Müzik zaten çalıyor.", ephemeral=True
-                )
+                await _gizli_yanit(interaction, "ℹ️ Müzik zaten çalıyor.")
                 return
             if SON_AYARLAR.get(self.guild_id) is None:
-                await interaction.response.send_message(
-                    "ℹ️ Önce `/kopru-ac` ile iki odayı seç.", ephemeral=True
-                )
+                await _gizli_yanit(interaction, "ℹ️ Önce `/kopru-ac` ile iki odayı seç.")
                 return
             # Yayini acmak sifreye bagli; menu -> sifre -> baslat
             await interaction.response.send_modal(
@@ -1062,6 +1182,54 @@ class MuzikPanelView(discord.ui.View):
             await kopruyu_kapat(kopru)
             sonuc = "⏸️ **Müzik durduruldu.**"
 
+        await interaction.edit_original_response(
+            content=sonuc,
+            embed=_panel_embed(self.guild_id),
+            view=MuzikPanelView(self.guild_id, self.sahip_id),
+        )
+
+
+class DMPanelView(discord.ui.View):
+    """DM ile gelen muzik paneli: once sifre sorar, sonra baslat secenegi sunar."""
+
+    def __init__(self, guild_id: int, sahip_id: int) -> None:
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.sahip_id = sahip_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.sahip_id:
+            await _gizli_yanit(interaction, "Bu panel başkasına ait.")
+            return False
+        return True
+
+    @discord.ui.button(label="Şifre gir", style=discord.ButtonStyle.primary, emoji="🔒")
+    async def sifre(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(
+            SifreModal(guild_id=self.guild_id, sahip_id=self.sahip_id, amac="dm")
+        )
+
+
+class DMBaslatView(discord.ui.View):
+    """Sifre dogruysa gelen tek buton: muzigi yeniden baslatir."""
+
+    def __init__(self, guild_id: int, sahip_id: int) -> None:
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.sahip_id = sahip_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.sahip_id:
+            await _gizli_yanit(interaction, "Bu panel başkasına ait.")
+            return False
+        return True
+
+    @discord.ui.button(
+        label="Müziği Başlat", style=discord.ButtonStyle.success, emoji="▶️"
+    )
+    async def baslat(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(thinking=True)
+        sonuc = await _dinlemeyi_ac(self.guild_id, self.sahip_id, interaction)
         await interaction.edit_original_response(
             content=sonuc,
             embed=_panel_embed(self.guild_id),
@@ -1093,7 +1261,17 @@ class SifreModal(discord.ui.Modal, title="🔒 Şifre Gerekli"):
                 self.guild_id,
                 getattr(interaction.user, "id", "?"),
             )
-            await interaction.response.send_message("❌ Şifre yanlış.", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ Şifre yanlış.", ephemeral=interaction.guild is not None
+            )
+            return
+
+        if self.amac == "dm":
+            await interaction.response.edit_message(
+                content="🔓 Şifre doğru. Müziği başlatmak için aşağıdaki butona bas.",
+                embed=_dm_panel_embed(self.guild_id, sifre_gerekli=False),
+                view=DMBaslatView(self.guild_id, self.sahip_id),
+            )
             return
 
         if self.amac == "kurulum":
@@ -1112,7 +1290,9 @@ class SifreModal(discord.ui.Modal, title="🔒 Şifre Gerekli"):
             )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(
+            ephemeral=interaction.guild is not None, thinking=True
+        )
         sonuc = await _dinlemeyi_ac(self.guild_id, self.sahip_id, interaction)
         await interaction.edit_original_response(
             content=sonuc,
@@ -1302,7 +1482,8 @@ async def main() -> None:
         log.critical("TOKEN_1 ve TOKEN_2 ortam degiskenlerinin ikisi de gerekli.")
         raise SystemExit(1)
     if MUZIK_FFMPEG is None:
-        log.warning("muzik devre disi (paket eksik): %s", _MUZIK_HATASI)
+        # Paketler eksikse arka planda kurmayi dene; bot girisini geciktirmesin.
+        threading.Thread(target=_muzik_hazirla, daemon=True).start()
     else:
         log.info("muzik hazir, ffmpeg: %s", MUZIK_FFMPEG)
 
