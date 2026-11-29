@@ -236,130 +236,144 @@ class KopruKontrolView(discord.ui.View):
         ],
     )
     async def menu_sec(self, select: discord.ui.Select, interaction: discord.Interaction):
-        secim = select.values[0]
-        print(f"[MENU SECIM - {self.sunucu_id}] secim={secim} alici={self.alici_kanal_id} verici={self.verici_kanal_id}", flush=True)
-
-        if secim == "swap":
-            self.alici_kanal_id, self.verici_kanal_id = self.verici_kanal_id, self.alici_kanal_id
-            embed = discord.Embed(
-                title="🔄 Kanal ID'leri Yer Değiştirildi",
-                color=discord.Color.blurple(),
-            )
-            embed.add_field(name="📥 Alıcı Bot Kanal ID", value=f"`{self.alici_kanal_id}`", inline=True)
-            embed.add_field(name="📤 Verici Bot Kanal ID", value=f"`{self.verici_kanal_id}`", inline=True)
-            await interaction.response.edit_message(embed=embed, view=self)
-            return
-
-        if secim == "stop":
-            await _ses_aktarimini_durdur(self.sunucu_id)
-            for etiket, b in (("ALICI", bot_alici), ("VERICI", bot_verici)):
-                guild = b.get_guild(self.sunucu_id)
-                if guild and guild.voice_client:
-                    print(f"[KOPRU KAPAT - {etiket}] Odadan cikiliyor...", flush=True)
-                    await guild.voice_client.disconnect(force=True)
-            aktif_kopruler.pop(self.sunucu_id, None)
-            await interaction.response.edit_message(
-                content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
-                embed=None,
-                view=None,
-            )
-            return
-
         try:
+            secim = select.values[0]
+            print(f"[MENU SECIM - {self.sunucu_id}] secim={secim} alici={self.alici_kanal_id} verici={self.verici_kanal_id}", flush=True)
+
+            if secim == "swap":
+                self.alici_kanal_id, self.verici_kanal_id = self.verici_kanal_id, self.alici_kanal_id
+                embed = discord.Embed(
+                    title="🔄 Kanal ID'leri Yer Değiştirildi",
+                    color=discord.Color.blurple(),
+                )
+                embed.add_field(name="📥 Alıcı Bot Kanal ID", value=f"`{self.alici_kanal_id}`", inline=True)
+                embed.add_field(name="📤 Verici Bot Kanal ID", value=f"`{self.verici_kanal_id}`", inline=True)
+                await interaction.response.edit_message(embed=embed, view=self)
+                return
+
+            if secim == "stop":
+                await _ses_aktarimini_durdur(self.sunucu_id)
+                for etiket, b in (("ALICI", bot_alici), ("VERICI", bot_verici)):
+                    guild = b.get_guild(self.sunucu_id)
+                    if guild and guild.voice_client:
+                        print(f"[KOPRU KAPAT - {etiket}] Odadan cikiliyor...", flush=True)
+                        await guild.voice_client.disconnect(force=True)
+                aktif_kopruler.pop(self.sunucu_id, None)
+                await interaction.response.edit_message(
+                    content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
+                    embed=None,
+                    view=None,
+                )
+                return
+
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
-        except Exception as exc:
-            print(f"[DEFER UYARI - {self.sunucu_id}] {type(exc).__name__}: {exc}", flush=True)
 
-        guild_alici = bot_alici.get_guild(self.sunucu_id)
-        guild_verici = bot_verici.get_guild(self.sunucu_id)
+            guild_alici = bot_alici.get_guild(self.sunucu_id)
+            guild_verici = bot_verici.get_guild(self.sunucu_id)
 
-        if not guild_alici or not guild_verici:
-            await interaction.followup.send(
-                "❌ İki bot da bu sunucuda bulunamadı. Botların sunucuya eklendiğinden emin ol.",
-                ephemeral=True,
-            )
-            return
+            if not guild_alici or not guild_verici:
+                await interaction.followup.send(
+                    "❌ İki bot da bu sunucuda bulunamadı. Botların sunucuya eklendiğinden emin ol.",
+                    ephemeral=True,
+                )
+                return
 
-        alici_kanal = guild_alici.get_channel(self.alici_kanal_id)
-        verici_kanal = guild_verici.get_channel(self.verici_kanal_id)
+            alici_kanal = guild_alici.get_channel(self.alici_kanal_id)
+            verici_kanal = guild_verici.get_channel(self.verici_kanal_id)
 
-        if not isinstance(alici_kanal, discord.VoiceChannel) or not isinstance(verici_kanal, discord.VoiceChannel):
-            await interaction.followup.send(
-                "❌ Girilen ID'lerden biri geçerli bir ses kanalı ID'si değil veya bot kanalı göremiyor.",
-                ephemeral=True,
-            )
-            return
+            if not isinstance(alici_kanal, discord.VoiceChannel) or not isinstance(verici_kanal, discord.VoiceChannel):
+                await interaction.followup.send(
+                    "❌ Girilen ID'lerden biri geçerli bir ses kanalı ID'si değil veya bot kanalı göremiyor.",
+                    ephemeral=True,
+                )
+                return
 
-        async def _bagla_tek_bot(
-            guild_inst: discord.Guild,
-            kanal: discord.VoiceChannel,
-            etiket: str,
-            dinleyici_mi: bool = False,
-        ):
-            print(f"[SES ADIM - {etiket}] Kanal {kanal.id} ({kanal.name}) kontrol ediliyor...", flush=True)
-            if guild_inst.voice_client:
-                if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
-                    print(f"[SES ADIM - {etiket}] Zaten bu kanalda.", flush=True)
-                    return guild_inst.voice_client
-                print(f"[SES ADIM - {etiket}] Mevcut ses baglantisi kapatiliyor...", flush=True)
-                await guild_inst.voice_client.disconnect(force=True)
-                await asyncio.sleep(0.8)
+            async def _bagla_tek_bot(
+                guild_inst: discord.Guild,
+                kanal: discord.VoiceChannel,
+                etiket: str,
+                dinleyici_mi: bool = False,
+            ):
+                print(f"[SES ADIM - {etiket}] Kanal {kanal.id} ({kanal.name}) kontrol ediliyor...", flush=True)
+                if guild_inst.voice_client:
+                    if guild_inst.voice_client.channel and guild_inst.voice_client.channel.id == kanal.id:
+                        print(f"[SES ADIM - {etiket}] Zaten bu kanalda.", flush=True)
+                        return guild_inst.voice_client
+                    print(f"[SES ADIM - {etiket}] Mevcut ses baglantisi kapatiliyor...", flush=True)
+                    await guild_inst.voice_client.disconnect(force=True)
+                    await asyncio.sleep(0.8)
 
-            print(f"[SES ADIM - {etiket}] kanal.connect() baslatiliyor...", flush=True)
-            if dinleyici_mi and voice_recv is not None and hasattr(voice_recv, "VoiceRecvClient"):
+                print(f"[SES ADIM - {etiket}] kanal.connect() baslatiliyor...", flush=True)
+                if dinleyici_mi and voice_recv is not None and hasattr(voice_recv, "VoiceRecvClient"):
+                    try:
+                        vc = await asyncio.wait_for(
+                            kanal.connect(cls=voice_recv.VoiceRecvClient, timeout=20.0, reconnect=True),
+                            timeout=21.0,
+                        )
+                        print(f"[SES ADIM - {etiket}] Baglandi (VoiceRecvClient)! is_connected={vc.is_connected()}", flush=True)
+                        return vc
+                    except Exception as exc:
+                        print(
+                            f"[SES ADIM UYARI - {etiket}] VoiceRecvClient baglanamadi ({type(exc).__name__}: {exc}), standart baglanti deneniyor...",
+                            flush=True,
+                        )
+
+                vc = await asyncio.wait_for(
+                    kanal.connect(timeout=20.0, reconnect=True),
+                    timeout=21.0,
+                )
+                print(f"[SES ADIM - {etiket}] Baglandi! is_connected={vc.is_connected()}", flush=True)
+                return vc
+
+            try:
+                vc_alici = await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI", dinleyici_mi=True)
+                await asyncio.sleep(1.2)
+                vc_verici = await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI", dinleyici_mi=False)
+
+                if vc_alici and vc_verici:
+                    await _ses_aktarimini_baslat(self.sunucu_id, vc_alici, vc_verici)
+
+                aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
+
+                onay_embed = discord.Embed(
+                    title="✅ Ses Köprüsü Bağlandı",
+                    description="Seçilen kanal ID'leri üzerinden bağlantı ve ses aktarımı kuruldu.",
+                    color=discord.Color.green(),
+                )
+                onay_embed.add_field(name="📥 Alıcı Bot Kanalı", value=f"{alici_kanal.mention} (`{alici_kanal.id}`)", inline=False)
+                onay_embed.add_field(name="📤 Verici Bot Kanalı", value=f"{verici_kanal.mention} (`{verici_kanal.id}`)", inline=False)
+
+                await interaction.followup.send(embed=onay_embed, ephemeral=True)
+
+            except asyncio.TimeoutError:
+                print("[KOPRU HATA] kanal.connect() zaman asimina ugradi.", flush=True)
+                await interaction.followup.send(
+                    "⚠️ Bağlantı zaman aşımına uğradı (`kanal.connect` yanıt vermedi).",
+                    ephemeral=True,
+                )
+            except Exception as e:
+                hata_detay = f"{type(e).__name__}: {repr(e)}"
+                print(f"[KOPRU HATA] {hata_detay}", flush=True)
+                traceback.print_exc()
                 try:
-                    vc = await asyncio.wait_for(
-                        kanal.connect(cls=voice_recv.VoiceRecvClient, timeout=20.0, reconnect=True),
-                        timeout=21.0,
-                    )
-                    print(f"[SES ADIM - {etiket}] Baglandi (VoiceRecvClient)! is_connected={vc.is_connected()}", flush=True)
-                    return vc
-                except Exception as exc:
-                    print(
-                        f"[SES ADIM UYARI - {etiket}] VoiceRecvClient baglanamadi ({type(exc).__name__}: {exc}), standart baglanti deneniyor...",
-                        flush=True,
-                    )
-
-            vc = await asyncio.wait_for(
-                kanal.connect(timeout=20.0, reconnect=True),
-                timeout=21.0,
-            )
-            print(f"[SES ADIM - {etiket}] Baglandi! is_connected={vc.is_connected()}", flush=True)
-            return vc
-
-        try:
-            vc_alici = await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI", dinleyici_mi=True)
-            await asyncio.sleep(1.2)
-            vc_verici = await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI", dinleyici_mi=False)
-
-            if vc_alici and vc_verici:
-                await _ses_aktarimini_baslat(self.sunucu_id, vc_alici, vc_verici)
-
-            aktif_kopruler[self.sunucu_id] = (self.alici_kanal_id, self.verici_kanal_id)
-
-            onay_embed = discord.Embed(
-                title="✅ Ses Köprüsü Bağlandı",
-                description="Seçilen kanal ID'leri üzerinden bağlantı ve ses aktarımı kuruldu.",
-                color=discord.Color.green(),
-            )
-            onay_embed.add_field(name="📥 Alıcı Bot Kanalı", value=f"{alici_kanal.mention} (`{alici_kanal.id}`)", inline=False)
-            onay_embed.add_field(name="📤 Verici Bot Kanalı", value=f"{verici_kanal.mention} (`{verici_kanal.id}`)", inline=False)
-
-            await interaction.followup.send(embed=onay_embed, ephemeral=True)
-
-        except asyncio.TimeoutError:
-            print("[KOPRU HATA] kanal.connect() zaman asimina ugradi.", flush=True)
-            await interaction.followup.send(
-                "⚠️ Bağlantı zaman aşımına uğradı (`kanal.connect` yanıt vermedi).",
-                ephemeral=True,
-            )
-        except Exception as e:
-            hata_detay = f"{type(e).__name__}: {repr(e)}"
-            print(f"[KOPRU HATA] {hata_detay}", flush=True)
+                    await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
+                except Exception:
+                    pass
+        except Exception as menu_exc:
+            print(f"[MENU CALLBACK HATA - {self.sunucu_id}] {type(menu_exc).__name__}: {menu_exc}", flush=True)
             traceback.print_exc()
             try:
-                await interaction.followup.send(f"⚠️ Bağlantı sırasında hata oluştu: `{hata_detay}`", ephemeral=True)
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        f"⚠️ Menü işlenirken hata: `{type(menu_exc).__name__}: {menu_exc}`",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"⚠️ Menü işlenirken hata: `{type(menu_exc).__name__}: {menu_exc}`",
+                        ephemeral=True,
+                    )
             except Exception:
                 pass
 
