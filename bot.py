@@ -8,11 +8,13 @@ Alici bot ayrica ayni kanalda muzik calabilir; kendi caldigi muzik tekrar
 dinlenip kopruye gitmez (bot kendi sesini almaz).
 
 Komutlar:
-  /kopru-ac    : once sifre sorar, sonra iki odayi listeden secip kopruyu kurar
-  /kopru-dur   : kopruyu kapatir
-  /muzik-panel : "Muzigi Baslat / Durdur" secim menusu (sadece sana gorunur)
-  /muzik-cal   : sarki adi (veya YouTube linki) ile muzik calar
-  /muzik-kes   : calan muzigi keser
+  /kopru-ac  : once sifre sorar, sonra iki odayi listeden secip kopruyu kurar
+  /kopru-dur : kopruyu kapatir
+  /muzik-cal : sarki adi (veya YouTube linki) ile muzik calar
+  /muzik-kes : calan muzigi keser
+
+Muzik paneli slash komutu degildir: kopru otomatik kapaninca (odaya biri
+ girince) sadece sahibine DM'den gelir; once sifre, sonra "Muzigi Baslat".
 """
 
 from __future__ import annotations
@@ -305,8 +307,11 @@ MUZIKLER: dict[int, Muzik] = {}
 
 
 def _ses_bul(arama: str) -> tuple[str, str]:
-    """Sarki adini YouTube'da arar, dogrudan ses akisi adresini dondurur.
+    """Sarki adini arar ve dogrudan ses akisi adresini dondurur.
 
+    YouTube, Render gibi datacenter IP'lerinde "bot degilsin dogrula" hatasi
+    verdigi icin sirayla birkac kaynak denenir: YouTube aramasi (ilk sonuc),
+    sonra SoundCloud aramasi. Hangisi calisirsa o calar.
     yt-dlp bloklayan bir islem oldugu icin cagiran taraf thread'e atar.
     """
     if not _muzik_hazirla() or yt_dlp is None:
@@ -315,23 +320,50 @@ def _ses_bul(arama: str) -> tuple[str, str]:
     temel = {
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "noplaylist": True,
         "skip_download": True,
-        "default_search": "ytsearch1",
         "format": "bestaudio/best",
         "nocheckcertificate": True,
+        "socket_timeout": 20,
     }
-    # YouTube bazi sunucu IP'lerinde "bot degilsin dogrula" derse istemci
-    # degistirip bir kez daha deniyoruz.
-    denemeler = ({}, {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}})
-    son_hata: Exception | None = None
 
-    for ek in denemeler:
+    sorgu = (arama or "").strip()
+    if not sorgu:
+        raise RuntimeError("Sarki adi bos.")
+
+    if sorgu.lower().startswith(("http://", "https://")):
+        denemeler: list[tuple[str, dict]] = [
+            (
+                sorgu,
+                {"extractor_args": {"youtube": {"player_client": ["default", "android_vr"]}}},
+            ),
+            (sorgu, {}),
+        ]
+    else:
+        denemeler = [
+            # 1) YouTube: arama cubuguna yazmis gibi ilk sonuc
+            (
+                f"ytsearch1:{sorgu}",
+                {"extractor_args": {"youtube": {"player_client": ["default", "android_vr"]}}},
+            ),
+            # 2) YouTube IP'yi engellediyse SoundCloud'da ayni isimle ilk sonuc
+            (f"scsearch1:{sorgu}", {}),
+            # 3) Son sans: YouTube'un baska istemcileri
+            (
+                f"ytsearch1:{sorgu}",
+                {"extractor_args": {"youtube": {"player_client": ["web_embedded", "tv_samsung"]}}},
+            ),
+        ]
+
+    son_hata: Exception | None = None
+    for hedef, ek in denemeler:
         try:
             with yt_dlp.YoutubeDL({**temel, **ek}) as ytdl:
-                bilgi = ytdl.extract_info(arama, download=False)
+                bilgi = ytdl.extract_info(hedef, download=False)
         except Exception as exc:
             son_hata = exc
+            log.info("muzik kaynagi basarisiz (%s): %s", hedef[:48], str(exc)[:160])
             continue
 
         if bilgi and bilgi.get("entries") is not None:
@@ -342,7 +374,8 @@ def _ses_bul(arama: str) -> tuple[str, str]:
 
         adres = bilgi.get("url")
         if adres:
-            return adres, (bilgi.get("title") or arama)
+            log.info("muzik kaynagi: %s", bilgi.get("extractor_key") or bilgi.get("extractor") or "?")
+            return adres, (bilgi.get("title") or sorgu)
         son_hata = RuntimeError("Sarkinin ses akisi adresi alinamadi.")
 
     raise RuntimeError(f"Sarki bulunamadi: {son_hata}")
@@ -824,38 +857,6 @@ def _onay_embed(guild_id: int, alici_id: int, verici_id: int) -> discord.Embed:
     return embed
 
 
-def _panel_embed(guild_id: int) -> discord.Embed:
-    kopru = KOPRULER.get(guild_id)
-    ayar = SON_AYARLAR.get(guild_id) or {}
-    acik = kopru is not None and kopru.aktif
-
-    embed = discord.Embed(
-        title="🎚️ Müzik Paneli",
-        description=(
-            "Durum: **müzik çalıyor** ▶️\nYayın açık, alıcı odadaki ses sana geliyor."
-            if acik
-            else "Durum: **müzik durdu** ⏸️\nYayın kapalı."
-        ),
-        color=discord.Color.green() if acik else discord.Color.dark_grey(),
-    )
-
-    alici_id = kopru.alici_kanal_id if kopru is not None else ayar.get("alici")
-    verici_id = kopru.verici_kanal_id if kopru is not None else ayar.get("verici")
-    if alici_id:
-        embed.add_field(name="🎧 Alıcı oda", value=_kanal_adi(guild_id, alici_id), inline=True)
-    if verici_id:
-        embed.add_field(name="🔊 Verici oda", value=_kanal_adi(guild_id, verici_id), inline=True)
-
-    muzik = MUZIKLER.get(guild_id)
-    if muzik is not None:
-        embed.add_field(name="🎵 Çalan", value=muzik.baslik[:120], inline=False)
-
-    embed.set_footer(
-        text="Müziği Başlat = yayını aç · Müziği Durdur = yayını kapat · Bu panel sadece sana görünür"
-    )
-    return embed
-
-
 async def _gizli_yanit(interaction: discord.Interaction, metin: str) -> None:
     """DM'de ephemeral mesaj olmadigi icin orada normal mesaj gonderir."""
     await interaction.response.send_message(
@@ -1062,9 +1063,12 @@ class KopruOnayView(discord.ui.View):
                 return
 
         await interaction.edit_original_response(
-            content="✅ Ses köprüsü bağlandı. Kontroller aşağıda — sadece sen görürsün.",
-            embed=_panel_embed(self.guild_id),
-            view=MuzikPanelView(self.guild_id, interaction.user.id),
+            content=(
+                "✅ Ses köprüsü bağlandı.\n"
+                "Müzik paneli artık komut değil: köprü otomatik kapanınca DM'ne gelir."
+            ),
+            embed=None,
+            view=None,
         )
 
     @discord.ui.button(
@@ -1115,80 +1119,6 @@ async def _dinlemeyi_ac(
     return "▶️ **Müzik başladı.**"
 
 
-class MuzikPanelView(discord.ui.View):
-    """Yayini acip kapatan gizli isimli secim menusu."""
-
-    def __init__(self, guild_id: int, sahip_id: int) -> None:
-        super().__init__(timeout=None)
-        self.guild_id = guild_id
-        self.sahip_id = sahip_id
-
-        secim = discord.ui.Select(
-            placeholder="Müzik kontrolü...",
-            min_values=1,
-            max_values=1,
-            options=[
-                discord.SelectOption(
-                    label="Müziği Başlat",
-                    value="baslat",
-                    emoji="▶️",
-                    description="Yayını açar",
-                ),
-                discord.SelectOption(
-                    label="Müziği Durdur",
-                    value="durdur",
-                    emoji="⏸️",
-                    description="Yayını kapatır",
-                ),
-            ],
-        )
-        secim.callback = self._secildi
-        self.add_item(secim)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.sahip_id:
-            await _gizli_yanit(interaction, "Bu panel başkasına ait.")
-            return False
-        return True
-
-    async def _secildi(self, interaction: discord.Interaction) -> None:
-        degerler = (interaction.data or {}).get("values") or []
-        if not degerler:
-            return
-
-        if degerler[0] == "baslat":
-            kopru = KOPRULER.get(self.guild_id)
-            if kopru is not None and kopru.aktif:
-                await _gizli_yanit(interaction, "ℹ️ Müzik zaten çalıyor.")
-                return
-            if SON_AYARLAR.get(self.guild_id) is None:
-                await _gizli_yanit(interaction, "ℹ️ Önce `/kopru-ac` ile iki odayı seç.")
-                return
-            # Yayini acmak sifreye bagli; menu -> sifre -> baslat
-            await interaction.response.send_modal(
-                SifreModal(
-                    guild_id=self.guild_id,
-                    sahip_id=interaction.user.id,
-                    amac="baslat",
-                )
-            )
-            return
-
-        await interaction.response.defer()
-        kopru = KOPRULER.get(self.guild_id)
-        if kopru is None or not kopru.aktif:
-            sonuc = "ℹ️ Müzik zaten durmuş."
-        else:
-            await kopruyu_kapat(kopru)
-            sonuc = "⏸️ **Müzik durduruldu.**"
-
-        await interaction.edit_original_response(
-            content=sonuc,
-            embed=_panel_embed(self.guild_id),
-            view=MuzikPanelView(self.guild_id, self.sahip_id),
-        )
-
-
 class DMPanelView(discord.ui.View):
     """DM ile gelen muzik paneli: once sifre sorar, sonra baslat secenegi sunar."""
 
@@ -1230,10 +1160,46 @@ class DMBaslatView(discord.ui.View):
     async def baslat(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(thinking=True)
         sonuc = await _dinlemeyi_ac(self.guild_id, self.sahip_id, interaction)
+        kopru = KOPRULER.get(self.guild_id)
+        acik = kopru is not None and kopru.aktif
         await interaction.edit_original_response(
             content=sonuc,
-            embed=_panel_embed(self.guild_id),
-            view=MuzikPanelView(self.guild_id, self.sahip_id),
+            embed=_dm_panel_embed(self.guild_id),
+            view=(
+                DMDurdurView(self.guild_id, self.sahip_id)
+                if acik
+                else DMBaslatView(self.guild_id, self.sahip_id)
+            ),
+        )
+
+
+class DMDurdurView(discord.ui.View):
+    """Yayin acikken DM'den gelen 'Muzigi Durdur' butonu."""
+
+    def __init__(self, guild_id: int, sahip_id: int) -> None:
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.sahip_id = sahip_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.sahip_id:
+            await _gizli_yanit(interaction, "Bu panel başkasına ait.")
+            return False
+        return True
+
+    @discord.ui.button(label="Müziği Durdur", style=discord.ButtonStyle.danger, emoji="⏸️")
+    async def durdur(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(thinking=True)
+        kopru = KOPRULER.get(self.guild_id)
+        if kopru is not None and kopru.aktif:
+            await kopruyu_kapat(kopru)
+            sonuc = "⏸️ **Müzik durduruldu.**"
+        else:
+            sonuc = "ℹ️ Müzik zaten durmuş."
+        await interaction.edit_original_response(
+            content=sonuc,
+            embed=_dm_panel_embed(self.guild_id),
+            view=DMPanelView(self.guild_id, self.sahip_id),
         )
 
 
@@ -1290,16 +1256,6 @@ class SifreModal(discord.ui.Modal, title="🔒 Şifre Gerekli"):
             )
             return
 
-        await interaction.response.defer(
-            ephemeral=interaction.guild is not None, thinking=True
-        )
-        sonuc = await _dinlemeyi_ac(self.guild_id, self.sahip_id, interaction)
-        await interaction.edit_original_response(
-            content=sonuc,
-            embed=_panel_embed(self.guild_id),
-            view=MuzikPanelView(self.guild_id, self.sahip_id),
-        )
-
 
 # ------------------------------------------------------------------ botlar
 
@@ -1350,19 +1306,6 @@ async def kopru_dur(interaction: discord.Interaction):
         return
     await kopruyu_kapat(kopru)
     await interaction.edit_original_response(content="🛑 Köprü kapatıldı, botlar odalardan ayrıldı.")
-
-
-@bot_alici.tree.command(name="muzik-panel", description="Müzik kontrol panelini açar (sadece sana görünür)")
-async def muzik_panel(interaction: discord.Interaction):
-    if interaction.guild_id is None:
-        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
-        return
-    await interaction.response.send_message(
-        content="Kontroller aşağıda — bu mesajı senden başkası görmez.",
-        embed=_panel_embed(interaction.guild_id),
-        view=MuzikPanelView(interaction.guild_id, interaction.user.id),
-        ephemeral=True,
-    )
 
 
 @bot_alici.tree.command(name="muzik-cal", description="Alıcı odada şarkı çalar")
@@ -1423,9 +1366,7 @@ async def on_ready():
         try:
             await bot_alici.tree.sync()
             _senkronize_edildi = True
-            log.info(
-                "[/kopru-ac, /kopru-dur, /muzik-panel, /muzik-cal, /muzik-kes senkronize edildi]"
-            )
+            log.info("[/kopru-ac, /kopru-dur, /muzik-cal, /muzik-kes senkronize edildi]")
         except Exception as exc:
             log.error("komut senkronizasyonu basarisiz: %s: %s", type(exc).__name__, exc)
 
