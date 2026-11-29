@@ -296,13 +296,14 @@ class KopruKontrolView(discord.ui.View):
                     return guild_inst.voice_client
                 print(f"[SES ADIM - {etiket}] Mevcut ses baglantisi kapatiliyor...", flush=True)
                 await guild_inst.voice_client.disconnect(force=True)
+                await asyncio.sleep(0.8)
 
             print(f"[SES ADIM - {etiket}] kanal.connect() baslatiliyor...", flush=True)
             if dinleyici_mi and voice_recv is not None:
                 try:
                     vc = await asyncio.wait_for(
-                        kanal.connect(cls=voice_recv.VoiceRecvClient, timeout=15.0, reconnect=True),
-                        timeout=16.0,
+                        kanal.connect(cls=voice_recv.VoiceRecvClient, timeout=25.0, reconnect=True),
+                        timeout=26.0,
                     )
                     print(f"[SES ADIM - {etiket}] Baglandi (VoiceRecvClient)! is_connected={vc.is_connected()}", flush=True)
                     return vc
@@ -310,14 +311,15 @@ class KopruKontrolView(discord.ui.View):
                     print(f"[SES ADIM UYARI - {etiket}] VoiceRecvClient baglanamadi ({type(exc).__name__}), standart baglanti deneniyor...", flush=True)
 
             vc = await asyncio.wait_for(
-                kanal.connect(timeout=15.0, reconnect=True),
-                timeout=16.0,
+                kanal.connect(timeout=25.0, reconnect=True),
+                timeout=26.0,
             )
             print(f"[SES ADIM - {etiket}] Baglandi! is_connected={vc.is_connected()}", flush=True)
             return vc
 
         try:
             vc_alici = await _bagla_tek_bot(guild_alici, alici_kanal, "ALICI", dinleyici_mi=True)
+            await asyncio.sleep(1.5)
             vc_verici = await _bagla_tek_bot(guild_verici, verici_kanal, "VERICI", dinleyici_mi=False)
 
             if vc_alici and vc_verici:
