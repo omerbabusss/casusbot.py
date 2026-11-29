@@ -109,12 +109,21 @@ if voice_recv is not None:
             self.kaynak = kaynak
             self.alici_bot_id = alici_bot_id
             self.sunucu_id = sunucu_id
-            self._ilk_konusan_loglandi = False
+            self._paket_sayac = 0
 
         def wants_opus(self) -> bool:
             return False
 
         def write(self, user, data):
+            self._paket_sayac += 1
+            if self._paket_sayac in (1, 25, 100) or self._paket_sayac % 250 == 0:
+                pcm = getattr(data, "pcm", None)
+                opus = getattr(data, "opus", None)
+                print(
+                    f"[SINK TANI - {self.sunucu_id}] paket=#{self._paket_sayac} user={getattr(user, 'name', user)} bot={getattr(user, 'bot', None)} pcm_len={len(pcm) if pcm else 0} opus_len={len(opus) if opus else 0}",
+                    flush=True,
+                )
+
             if not user or getattr(user, "bot", False):
                 return
             user_id = getattr(user, "id", None)
@@ -123,12 +132,6 @@ if voice_recv is not None:
 
             pcm = getattr(data, "pcm", None)
             if pcm:
-                if not self._ilk_konusan_loglandi:
-                    self._ilk_konusan_loglandi = True
-                    print(
-                        f"[SES AKIS - {self.sunucu_id}] Konusan algilandi: {getattr(user, 'name', user_id)} (pcm={len(pcm)})",
-                        flush=True,
-                    )
                 self.kaynak.pcm_ekle(pcm)
 
         def cleanup(self):
@@ -203,10 +206,18 @@ async def _ses_aktarimini_durdur(sunucu_id: int):
         kaynak.cleanup()
 
 
-class KopruMenuSelect(discord.ui.Select):
-    def __init__(self, parent_view: "KopruKontrolView"):
-        self.parent_view = parent_view
-        options = [
+class KopruKontrolView(discord.ui.View):
+    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
+        super().__init__(timeout=300)
+        self.alici_kanal_id = alici_kanal_id
+        self.verici_kanal_id = verici_kanal_id
+        self.sunucu_id = sunucu_id
+
+    @discord.ui.select(
+        placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
+        min_values=1,
+        max_values=1,
+        options=[
             discord.SelectOption(
                 label="Alıcı -> Verici (Standart)",
                 description="Alıcı bot kaynak odada, Verici bot hedef odada bağlanır",
@@ -222,27 +233,9 @@ class KopruMenuSelect(discord.ui.Select):
                 description="Aktif bağlantıyı sonlandırır",
                 value="stop",
             ),
-        ]
-        super().__init__(
-            placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.parent_view.menu_sec(interaction, self)
-
-
-class KopruKontrolView(discord.ui.View):
-    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int):
-        super().__init__(timeout=300)
-        self.alici_kanal_id = alici_kanal_id
-        self.verici_kanal_id = verici_kanal_id
-        self.sunucu_id = sunucu_id
-        self.add_item(KopruMenuSelect(self))
-
-    async def menu_sec(self, interaction: discord.Interaction, select: discord.ui.Select):
+        ],
+    )
+    async def menu_sec(self, select: discord.ui.Select, interaction: discord.Interaction):
         secim = select.values[0]
         print(f"[MENU SECIM - {self.sunucu_id}] secim={secim} alici={self.alici_kanal_id} verici={self.verici_kanal_id}", flush=True)
 
