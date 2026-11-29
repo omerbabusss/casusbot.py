@@ -410,18 +410,48 @@ async def _kopru_ac_islemi(ctx):
         await ctx.response.send_modal(KopruModal())
 
 
-if hasattr(bot_alici, "slash_command"):
-    @bot_alici.slash_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
-    async def kopru_ac(ctx):
-        await _kopru_ac_islemi(ctx)
-else:
-    @bot_alici.command(name="kopru-ac")
-    async def kopru_ac_prefix(ctx):
-        await _kopru_ac_islemi(ctx)
+async def kopru_ac_callback(ctx):
+    await _kopru_ac_islemi(ctx)
+
+
+def _slash_komut_ekle():
+    if hasattr(bot_alici, "application_command"):
+        @bot_alici.application_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+        async def kopru_ac_app(ctx):
+            await _kopru_ac_islemi(ctx)
+        return
+
+    if hasattr(bot_alici, "slash_command"):
+        @bot_alici.slash_command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+        async def kopru_ac_slash(ctx):
+            await _kopru_ac_islemi(ctx)
+        return
+
+    try:
+        from discord import app_commands
+        tree = app_commands.CommandTree(bot_alici)
+
+        @tree.command(name="kopru-ac", description="Kanal ID'lerini girip köprü menüsünü açar")
+        async def kopru_ac_tree(interaction: discord.Interaction):
+            await _kopru_ac_islemi(interaction)
+
+        bot_alici._kopru_tree = tree
+    except Exception as exc:
+        print(f"[KOMUT UYARI] Slash komut eklenemedi: {type(exc).__name__}: {exc}", flush=True)
+
+
+_slash_komut_ekle()
 
 
 @bot_alici.event
 async def on_ready():
+    tree = getattr(bot_alici, "_kopru_tree", None)
+    if tree is not None:
+        try:
+            await tree.sync()
+            print("[KOMUT] /kopru-ac tree senkronize edildi.", flush=True)
+        except Exception as exc:
+            print(f"[KOMUT SYNC HATA] {type(exc).__name__}: {exc}", flush=True)
     print(f"[Alıcı] Aktif: {bot_alici.user}", flush=True)
 
 
