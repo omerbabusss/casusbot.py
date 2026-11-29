@@ -1,5 +1,10 @@
-py-cord==2.6.1
-flask
-PyNaCl
-discord-ext-voice-recv
-audioop-lts
+# Ses ALMA (dinleme) icin DAVE / E2EE destekli paket.
+# Bu satir, DAVE destekli discord.py fork'unu ve davey kripto kutuphanesini
+# kendisi kurar; ayrica "discord.py" satiri EKLEMEYIN (cakisma olur).
+discord-ext-voice-recv @ git+https://github.com/zacker150/discord-ext-voice-recv
+
+# DAVE (MLS) kriptografisi
+davey>=0.1.6,<0.2
+
+# Render / UptimeRobot icin saglik sunucusu
+Flask>=3.0,<4
