@@ -1,12 +1,18 @@
-"""Coklu sunucu ses koprusu (discord.py + discord-ext-voice-recv).
+"""Coklu sunucu ses koprusu + muzik (discord.py + discord-ext-voice-recv).
 
 Iki bot calisir:
   * TOKEN_1 -> ALICI  : kaynak ses kanalina girer, konusanlari dinler.
   * TOKEN_2 -> VERICI : hedef ses kanalina girer, dinlenen sesi orada yayinlar.
 
-Botlar ayni sunucuda olmak zorunda degil; /kopru-ac komutuna iki kanal ID'si
-verilir. Alici botun duydugu ses, gecikmeyi dusuk tutan bir karistirici ile
-verici bota aktarilir.
+Alici bot ayrica ayni kanalda muzik calabilir; kendi caldigi muzik tekrar
+dinlenip kopruye gitmez (bot kendi sesini almaz).
+
+Komutlar:
+  /kopru-ac    : once sifre sorar, sonra iki odayi listeden secip kopruyu kurar
+  /kopru-dur   : kopruyu kapatir
+  /muzik-panel : "Muzigi Baslat / Durdur" secim menusu (sadece sana gorunur)
+  /muzik-cal   : sarki adi (veya YouTube linki) ile muzik calar
+  /muzik-kes   : calan muzigi keser
 """
 
 from __future__ import annotations
@@ -30,6 +36,18 @@ except Exception as _exc:  # kurulum eksikse anlasilir bir hata verelim
 else:
     _VOICE_RECV_HATASI = None
 
+try:
+    import imageio_ffmpeg
+    import yt_dlp
+
+    MUZIK_FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+    _MUZIK_HATASI: Exception | None = None
+except Exception as _exc:  # muzik paketleri yoksa bot yine de calissin
+    imageio_ffmpeg = None
+    yt_dlp = None
+    MUZIK_FFMPEG = None
+    _MUZIK_HATASI = _exc
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -40,6 +58,9 @@ log = logging.getLogger("kopru")
 
 TOKEN_1 = (os.environ.get("TOKEN_1") or "").strip()  # ALICI  (dinleyen)
 TOKEN_2 = (os.environ.get("TOKEN_2") or "").strip()  # VERICI (yayinlayan)
+
+# Kopruyu acmak icin sifre. Render'da KOPRU_SIFRE degiskeni verirsen o kullanilir.
+KOPRU_SIFRE = (os.environ.get("KOPRU_SIFRE") or "casus01.").strip()
 
 ORNEKLEME = 48000          # Discord sesi 48 kHz
 KANAL_SAYISI = 2           # stereo
@@ -189,14 +210,138 @@ if voice_recv is not None:
             pass
 
 
+# ------------------------------------------------------------------- müzik
+
+
+class Muzik:
+    """Sunucuda calan tek sarkinin durumu."""
+
+    def __init__(
+        self,
+        sunucu_id: int,
+        kaynak: discord.AudioSource,
+        baslik: str,
+        vc: discord.VoiceClient,
+        kanal_id: int,
+    ) -> None:
+        self.sunucu_id = sunucu_id
+        self.kaynak = kaynak
+        self.baslik = baslik
+        self.vc = vc
+        self.kanal_id = kanal_id
+        self.basladi = time.monotonic()
+
+
+MUZIKLER: dict[int, Muzik] = {}
+
+
+def _ses_bul(arama: str) -> tuple[str, str]:
+    """Sarki adini YouTube'da arar, dogrudan ses akisi adresini dondurur.
+
+    yt-dlp bloklayan bir islem oldugu icin cagiran taraf thread'e atar.
+    """
+    if yt_dlp is None:
+        raise RuntimeError(f"Muzik paketleri kurulu degil: {_MUZIK_HATASI}")
+
+    temel = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "default_search": "ytsearch1",
+        "format": "bestaudio/best",
+        "nocheckcertificate": True,
+    }
+    # YouTube bazi sunucu IP'lerinde "bot degilsin dogrula" derse istemci
+    # degistirip bir kez daha deniyoruz.
+    denemeler = ({}, {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}})
+    son_hata: Exception | None = None
+
+    for ek in denemeler:
+        try:
+            with yt_dlp.YoutubeDL({**temel, **ek}) as ytdl:
+                bilgi = ytdl.extract_info(arama, download=False)
+        except Exception as exc:
+            son_hata = exc
+            continue
+
+        if bilgi and bilgi.get("entries") is not None:
+            bilgi = next((g for g in bilgi["entries"] if g), None)
+        if not bilgi:
+            son_hata = RuntimeError("Arama sonucu bos dondu.")
+            continue
+
+        adres = bilgi.get("url")
+        if adres:
+            return adres, (bilgi.get("title") or arama)
+        son_hata = RuntimeError("Sarkinin ses akisi adresi alinamadi.")
+
+    raise RuntimeError(f"Sarki bulunamadi: {son_hata}")
+
+
+def _muzik_bitti(sunucu_id: int, kaynak: discord.AudioSource, hata: Exception | None) -> None:
+    if hata is not None:
+        log.warning("[%s] muzik durdu: %s: %s", sunucu_id, type(hata).__name__, hata)
+    else:
+        log.info("[%s] muzik bitti.", sunucu_id)
+    muzik = MUZIKLER.get(sunucu_id)
+    if muzik is not None and muzik.kaynak is kaynak:
+        MUZIKLER.pop(sunucu_id, None)
+
+
+def _muzik_durdur(sunucu_id: int) -> None:
+    muzik = MUZIKLER.pop(sunucu_id, None)
+    if muzik is None:
+        return
+    try:
+        if muzik.vc.is_playing():
+            muzik.vc.stop()
+    except Exception as exc:
+        log.info("[%s] muzik kapatilamadi: %s", sunucu_id, exc)
+
+
+async def _muzik_cal(
+    guild: discord.Guild, kanal: discord.VoiceChannel, arama: str
+) -> Muzik:
+    if MUZIK_FFMPEG is None:
+        raise RuntimeError(f"Muzik altyapisi eksik: {_MUZIK_HATASI}")
+
+    adres, baslik = await asyncio.to_thread(_ses_bul, arama)
+    vc = await _kanala_baglan(guild, kanal, dinleyici=True)
+
+    kaynak = discord.FFmpegPCMAudio(
+        adres,
+        executable=MUZIK_FFMPEG,
+        before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+        options="-vn",
+    )
+    if vc.is_playing():
+        vc.stop()
+    MUZIKLER.pop(guild.id, None)
+    muzik = Muzik(guild.id, kaynak, baslik, vc, kanal.id)
+    MUZIKLER[guild.id] = muzik
+    vc.play(kaynak, after=lambda hata, k=kaynak: _muzik_bitti(guild.id, k, hata))
+    log.info("[%s] muzik basladi: %s", guild.id, baslik)
+    return muzik
+
+
 # ------------------------------------------------------------------ köprü
 
 
 class Kopru:
-    def __init__(self, sunucu_id: int, alici_kanal_id: int, verici_kanal_id: int) -> None:
+    def __init__(
+        self,
+        sunucu_id: int,
+        alici_kanal_id: int,
+        verici_kanal_id: int,
+        *,
+        sahip_id: int | None = None,
+    ) -> None:
         self.sunucu_id = sunucu_id
         self.alici_kanal_id = alici_kanal_id
         self.verici_kanal_id = verici_kanal_id
+        self.sahip_id = sahip_id          # komutu calistiran kisi; odaya girerse durmaz
+        self.panel_etkilesimi: discord.Interaction | None = None
         self.vc_alici: discord.VoiceClient | None = None
         self.vc_verici: discord.VoiceClient | None = None
         self.kaynak: KopruKaynagi | None = None
@@ -209,6 +354,7 @@ class Kopru:
 
 KOPRULER: dict[int, Kopru] = {}
 KOPRU_KILITLERI: dict[int, asyncio.Lock] = {}
+SON_AYARLAR: dict[int, dict[str, int]] = {}   # kanal secimleri kapatinca da kalsin
 
 
 def _kilit(sunucu_id: int) -> asyncio.Lock:
@@ -405,6 +551,12 @@ async def kopruyu_kur(kopru: Kopru) -> tuple[discord.VoiceChannel, discord.Voice
 
     await _oynatmayi_baslat(kopru)
     await _dinlemeyi_baslat(kopru)
+
+    SON_AYARLAR[kopru.sunucu_id] = {
+        "alici": kopru.alici_kanal_id,
+        "verici": kopru.verici_kanal_id,
+        "sahip": kopru.sahip_id or 0,
+    }
     return alici_kanal, verici_kanal
 
 
@@ -412,6 +564,7 @@ async def kopruyu_kapat(kopru: Kopru, *, odalardan_cik: bool = True) -> None:
     kopru.aktif = False
     kopru.nesil += 1
     kopru.oynatma_nesil += 1
+    _muzik_durdur(kopru.sunucu_id)
     await _baglantilari_temizle(kopru)
 
     if odalardan_cik:
@@ -431,94 +584,340 @@ async def kopruyu_kapat(kopru: Kopru, *, odalardan_cik: bool = True) -> None:
     KOPRULER.pop(kopru.sunucu_id, None)
 
 
+async def _bildir(kopru: Kopru, metin: str) -> None:
+    """Sahibine once DM'den haber verir; DM kapaliysa gizli mesaja duser."""
+    if kopru.sahip_id:
+        kullanici = None
+        for b in (bot_alici, bot_verici):
+            kullanici = b.get_user(kopru.sahip_id)
+            if kullanici is not None:
+                break
+        if kullanici is None:
+            try:
+                kullanici = await bot_alici.fetch_user(kopru.sahip_id)
+            except Exception as exc:
+                log.info("[%s] sahip bulunamadi: %s", kopru.sunucu_id, exc)
+        if kullanici is not None:
+            try:
+                await kullanici.send(metin)
+                log.info("[%s] bildirim DM ile gonderildi.", kopru.sunucu_id)
+                return
+            except Exception as exc:
+                log.info("[%s] DM gonderilemedi (kapali olabilir): %s", kopru.sunucu_id, exc)
+
+    etkilesim = kopru.panel_etkilesimi
+    if etkilesim is not None:
+        try:
+            await etkilesim.followup.send(metin, ephemeral=True)
+            return
+        except Exception as exc:
+            log.info("[%s] gizli bildirim de gonderilemedi: %s", kopru.sunucu_id, exc)
+    log.info("[%s] %s", kopru.sunucu_id, metin)
+
+
+async def _otomatik_durdur(kopru: Kopru, uye: discord.Member) -> None:
+    ad = getattr(uye, "display_name", None) or getattr(uye, "name", "biri")
+    log.info("[%s] odaya %s geldi, kopru otomatik durduruldu.", kopru.sunucu_id, ad)
+    await kopruyu_kapat(kopru)
+    await _bildir(kopru, f"⏸️ **Müzik durduruldu.** Odaya **{ad}** geldi.")
+
+
+async def _vericiyi_ayir(kopru: Kopru, sebep: str) -> None:
+    """Verici botu odadan cikarir; alici (muzik) bot odada kalir.
+
+    Yayini dinleyen sahip odadan cikinca verici botun odada durmasi anlamsiz;
+    ama alici bot kaynak odada kalir, calan muzik devam eder.
+    """
+    kopru.aktif = False           # yeniden deneme / oynatma callback'leri dursun
+    kopru.oynatma_nesil += 1
+    vc = kopru.vc_verici
+    kopru.vc_verici = None
+    if vc is None:
+        return
+    try:
+        if vc.is_playing():
+            vc.stop()
+    except Exception:
+        pass
+    try:
+        await vc.disconnect(force=True)
+    except Exception as exc:
+        log.warning("[%s] verici odadan cikamadi: %s", kopru.sunucu_id, exc)
+    log.info(
+        "[%s] verici odadan ayrildi (%s), alici (muzik) bot odada kaldi.",
+        kopru.sunucu_id,
+        sebep,
+    )
+
+
 # ------------------------------------------------------------------- arayüz
 
 
-class KopruKontrolView(discord.ui.View):
-    def __init__(self, alici_kanal_id: int, verici_kanal_id: int, sunucu_id: int) -> None:
-        super().__init__(timeout=600)
-        self.alici_kanal_id = alici_kanal_id
-        self.verici_kanal_id = verici_kanal_id
-        self.sunucu_id = sunucu_id
+SAYFA_BOYUTU = 24  # Discord bir secimde en fazla 25 secenek kabul eder
 
-    def _embed(self, baslik: str, aciklama: str, renk: discord.Color) -> discord.Embed:
-        embed = discord.Embed(title=baslik, description=aciklama, color=renk)
-        embed.add_field(name="Alıcı bot kanalı", value=f"`{self.alici_kanal_id}`", inline=True)
-        embed.add_field(name="Verici bot kanalı", value=f"`{self.verici_kanal_id}`", inline=True)
-        return embed
 
-    # ONEMLI: discord.py callback'i (interaction, select) sirasiyla cagirir.
-    @discord.ui.select(
-        placeholder="Yönlendirme / Bot Eşleşme Menüsü Seç...",
-        min_values=1,
-        max_values=1,
-        options=[
-            discord.SelectOption(
-                label="Alıcı -> Verici (Standart)",
-                description="Alıcı bot kaynak odada, Verici bot hedef odada bağlanır",
-                value="normal",
+def _uygun_kanallar(
+    bot: commands.Bot, guild: discord.Guild, *, konusmali: bool = False
+) -> list[discord.VoiceChannel]:
+    """Botun gorebildigi ve baglanabildigi ses kanallari."""
+    uye = guild.get_member(bot.user.id) if bot.user else None
+    if uye is None:
+        return list(guild.voice_channels)
+
+    kanallar: list[discord.VoiceChannel] = []
+    for kanal in guild.voice_channels:
+        izin = kanal.permissions_for(uye)
+        if not (izin.view_channel and izin.connect):
+            continue
+        if konusmali and not izin.speak:
+            continue
+        kanallar.append(kanal)
+    return kanallar
+
+
+def _kanal_adi(guild_id: int, kanal_id: int | None) -> str:
+    if kanal_id is None:
+        return "seçilmedi"
+    for b in (bot_alici, bot_verici):
+        guild = b.get_guild(guild_id)
+        if guild is None:
+            continue
+        kanal = guild.get_channel(kanal_id)
+        if isinstance(kanal, discord.VoiceChannel):
+            return f"🔊 {kanal.name}"
+    return f"`{kanal_id}`"
+
+
+def _kurulum_embed(
+    guild_id: int, rol: str, alici_id: int | None, verici_id: int | None
+) -> discord.Embed:
+    if rol == "alici":
+        embed = discord.Embed(
+            title="🎧 Köprü Kurulumu — 1/2",
+            description=(
+                "**ALICI** botun gireceği kanalı listeden seç.\n"
+                "Ses bu odadan alınır — arkadaşlarının konuştuğu oda."
             ),
-            discord.SelectOption(
-                label="Ters Eşleşme (ID'leri Yer Değiştir)",
-                description="Girilen iki kanal ID'sinin yerini değiştirip bağlar",
-                value="swap",
+            color=discord.Color.gold(),
+        )
+    else:
+        embed = discord.Embed(
+            title="🔊 Köprü Kurulumu — 2/2",
+            description=(
+                "**VERİCİ** botun gireceği kanalı listeden seç.\n"
+                "Ses bu odada yayınlanır — senin oturacağın oda."
             ),
-            discord.SelectOption(
-                label="Köprüyü Kapat & Odalardan Çık",
-                description="Aktif bağlantıyı sonlandırır",
-                value="stop",
-            ),
-        ],
-    )
-    async def menu_sec(self, interaction: discord.Interaction, select: discord.ui.Select):
-        secim = select.values[0]
-        log.info(
-            "[%s] menu secimi: %s (alici=%s verici=%s)",
-            self.sunucu_id,
-            secim,
-            self.alici_kanal_id,
-            self.verici_kanal_id,
+            color=discord.Color.gold(),
         )
 
-        if secim == "swap":
-            self.alici_kanal_id, self.verici_kanal_id = self.verici_kanal_id, self.alici_kanal_id
+    if alici_id is not None:
+        embed.add_field(name="🎧 Alıcı oda", value=_kanal_adi(guild_id, alici_id), inline=True)
+    if verici_id is not None:
+        embed.add_field(name="🔊 Verici oda", value=_kanal_adi(guild_id, verici_id), inline=True)
+    return embed
+
+
+def _onay_embed(guild_id: int, alici_id: int, verici_id: int) -> discord.Embed:
+    embed = discord.Embed(
+        title="✅ Seçim Tamam",
+        description=(
+            "Kanallar doğruysa **Köprüyü Kur**'a bas.\n"
+            "Yerleri karıştıysa **Yerlerini Değiştir** ile düzelt."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="🎧 Alıcı (dinlenen) oda", value=_kanal_adi(guild_id, alici_id), inline=True
+    )
+    embed.add_field(
+        name="🔊 Verici (yayınlanan) oda", value=_kanal_adi(guild_id, verici_id), inline=True
+    )
+    return embed
+
+
+def _panel_embed(guild_id: int) -> discord.Embed:
+    kopru = KOPRULER.get(guild_id)
+    ayar = SON_AYARLAR.get(guild_id) or {}
+    acik = kopru is not None and kopru.aktif
+
+    embed = discord.Embed(
+        title="🎚️ Müzik Paneli",
+        description=(
+            "Durum: **müzik çalıyor** ▶️\nYayın açık, alıcı odadaki ses sana geliyor."
+            if acik
+            else "Durum: **müzik durdu** ⏸️\nYayın kapalı."
+        ),
+        color=discord.Color.green() if acik else discord.Color.dark_grey(),
+    )
+
+    alici_id = kopru.alici_kanal_id if kopru is not None else ayar.get("alici")
+    verici_id = kopru.verici_kanal_id if kopru is not None else ayar.get("verici")
+    if alici_id:
+        embed.add_field(name="🎧 Alıcı oda", value=_kanal_adi(guild_id, alici_id), inline=True)
+    if verici_id:
+        embed.add_field(name="🔊 Verici oda", value=_kanal_adi(guild_id, verici_id), inline=True)
+
+    muzik = MUZIKLER.get(guild_id)
+    if muzik is not None:
+        embed.add_field(name="🎵 Çalan", value=muzik.baslik[:120], inline=False)
+
+    embed.set_footer(
+        text="Müziği Başlat = yayını aç · Müziği Durdur = yayını kapat · Bu panel sadece sana görünür"
+    )
+    return embed
+
+
+class KanalSecView(discord.ui.View):
+    """Sunucudaki ses kanallarini listeden sectirir (tek adim)."""
+
+    def __init__(
+        self,
+        guild_id: int,
+        rol: str,
+        alici_id: int | None = None,
+        verici_id: int | None = None,
+        sayfa: int = 0,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.rol = rol
+        self.alici_id = alici_id
+        self.verici_id = verici_id
+
+        bot = bot_alici if rol == "alici" else bot_verici
+        guild = bot.get_guild(guild_id)
+        self.kanallar = (
+            _uygun_kanallar(bot, guild, konusmali=(rol == "verici")) if guild is not None else []
+        )
+        self.sayfa_sayisi = max(1, (len(self.kanallar) + SAYFA_BOYUTU - 1) // SAYFA_BOYUTU)
+        self.sayfa = max(0, min(sayfa, self.sayfa_sayisi - 1))
+
+        if not self.kanallar:
+            return
+
+        baslangic = self.sayfa * SAYFA_BOYUTU
+        dilim = self.kanallar[baslangic : baslangic + SAYFA_BOYUTU]
+        secenekler: list[discord.SelectOption] = []
+        for kanal in dilim:
+            kisi = sum(1 for u in kanal.members if not u.bot)
+            secenekler.append(
+                discord.SelectOption(
+                    label=kanal.name[:100],
+                    value=str(kanal.id),
+                    description=(f"{kisi} kişi var" if kisi else "boş")[:100],
+                )
+            )
+
+        secim = discord.ui.Select(
+            placeholder=(
+                "Alıcı botun gireceği ses kanalı..."
+                if self.rol == "alici"
+                else "Verici botun gireceği ses kanalı..."
+            ),
+            min_values=1,
+            max_values=1,
+            options=secenekler,
+        )
+        secim.callback = self._kanal_secildi
+        self.add_item(secim)
+
+        if self.sayfa_sayisi > 1:
+            geri = discord.ui.Button(
+                label="◀ Önceki",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.sayfa == 0,
+            )
+            geri.callback = self._geri
+            self.add_item(geri)
+
+            ileri = discord.ui.Button(
+                label="Sonraki ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.sayfa >= self.sayfa_sayisi - 1,
+            )
+            ileri.callback = self._ileri
+            self.add_item(ileri)
+
+    # ---- sayfa gezinme
+
+    async def _sayfaya_git(self, interaction: discord.Interaction, sayfa: int) -> None:
+        yeni = KanalSecView(self.guild_id, self.rol, self.alici_id, self.verici_id, sayfa)
+        await interaction.response.edit_message(
+            embed=_kurulum_embed(self.guild_id, self.rol, self.alici_id, self.verici_id),
+            view=yeni,
+        )
+
+    async def _geri(self, interaction: discord.Interaction) -> None:
+        await self._sayfaya_git(interaction, self.sayfa - 1)
+
+    async def _ileri(self, interaction: discord.Interaction) -> None:
+        await self._sayfaya_git(interaction, self.sayfa + 1)
+
+    # ---- secim
+
+    async def _kanal_secildi(self, interaction: discord.Interaction) -> None:
+        veriler = (interaction.data or {}).get("values") or []
+        if not veriler:
+            return
+        kanal_id = int(veriler[0])
+
+        if self.rol == "alici":
+            guild = bot_verici.get_guild(self.guild_id)
+            if guild is None or not _uygun_kanallar(bot_verici, guild, konusmali=True):
+                await interaction.response.edit_message(
+                    content=(
+                        "❌ Verici botun konuşma izni olan ses kanalı bulunamadı. "
+                        "Kanal izinlerini kontrol et."
+                    ),
+                    embed=None,
+                    view=None,
+                )
+                return
             await interaction.response.edit_message(
-                embed=self._embed(
-                    "🔄 Kanal ID'leri Yer Değiştirildi",
-                    "Menüden tekrar seçim yaparak bağlantıyı kurabilirsin.",
-                    discord.Color.blurple(),
-                ),
-                view=self,
+                embed=_kurulum_embed(self.guild_id, "verici", kanal_id, None),
+                view=KanalSecView(self.guild_id, "verici", alici_id=kanal_id),
             )
             return
 
-        if secim == "stop":
-            kopru = KOPRULER.get(self.sunucu_id)
-            await interaction.response.defer(ephemeral=True)
-            if kopru is not None:
-                await kopruyu_kapat(kopru)
-            await interaction.edit_original_response(
-                content="🛑 Köprü kapatıldı ve botlar ses kanallarından ayrıldı.",
-                embed=None,
-                view=None,
-            )
-            return
+        await interaction.response.edit_message(
+            embed=_onay_embed(self.guild_id, self.alici_id, kanal_id),
+            view=KopruOnayView(self.guild_id, self.alici_id, kanal_id),
+        )
 
-        # normal
+
+class KopruOnayView(discord.ui.View):
+    """Secilen iki kanalla kopruyu kurar."""
+
+    def __init__(self, guild_id: int, alici_id: int, verici_id: int) -> None:
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.alici_id = alici_id
+        self.verici_id = verici_id
+
+    @discord.ui.button(label="Köprüyü Kur", style=discord.ButtonStyle.success, emoji="🔗")
+    async def kur(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True)
-        async with _kilit(self.sunucu_id):
-            kopru = KOPRULER.get(self.sunucu_id)
+        async with _kilit(self.guild_id):
+            kopru = KOPRULER.get(self.guild_id)
             if kopru is None:
-                kopru = Kopru(self.sunucu_id, self.alici_kanal_id, self.verici_kanal_id)
+                kopru = Kopru(
+                    self.guild_id,
+                    self.alici_id,
+                    self.verici_id,
+                    sahip_id=interaction.user.id,
+                )
             else:
-                kopru.alici_kanal_id = self.alici_kanal_id
-                kopru.verici_kanal_id = self.verici_kanal_id
-            KOPRULER[self.sunucu_id] = kopru
+                kopru.alici_kanal_id = self.alici_id
+                kopru.verici_kanal_id = self.verici_id
+                kopru.sahip_id = interaction.user.id
+            kopru.panel_etkilesimi = interaction
+            KOPRULER[self.guild_id] = kopru
 
             try:
-                alici_kanal, verici_kanal = await kopruyu_kur(kopru)
+                await kopruyu_kur(kopru)
             except asyncio.TimeoutError:
                 kopru.aktif = False
+                KOPRULER.pop(self.guild_id, None)
                 await interaction.edit_original_response(
                     content="⚠️ Ses kanalına bağlanma zaman aşımına uğradı. Tekrar dene.",
                     embed=None,
@@ -527,7 +926,8 @@ class KopruKontrolView(discord.ui.View):
                 return
             except Exception as exc:
                 kopru.aktif = False
-                log.exception("[%s] kopru kurulamadi", self.sunucu_id)
+                KOPRULER.pop(self.guild_id, None)
+                log.exception("[%s] kopru kurulamadi", self.guild_id)
                 await interaction.edit_original_response(
                     content=f"⚠️ Bağlantı hatası: `{type(exc).__name__}: {exc}`",
                     embed=None,
@@ -535,65 +935,189 @@ class KopruKontrolView(discord.ui.View):
                 )
                 return
 
-        embed = self._embed(
-            "✅ Ses Köprüsü Bağlandı",
-            "Alıcı odadaki ses artık verici odada duyuluyor. Menüden kapatabilirsin.",
-            discord.Color.green(),
+        await interaction.edit_original_response(
+            content="✅ Ses köprüsü bağlandı. Kontroller aşağıda — sadece sen görürsün.",
+            embed=_panel_embed(self.guild_id),
+            view=MuzikPanelView(self.guild_id, interaction.user.id),
         )
-        embed.add_field(name="Alıcı oda", value=alici_kanal.mention, inline=True)
-        embed.add_field(name="Verici oda", value=verici_kanal.mention, inline=True)
-        await interaction.edit_original_response(embed=embed, view=self)
 
-
-class KopruModal(discord.ui.Modal, title="Ses Köprüsü Kanal ID Girişi"):
-    alici_input = discord.ui.TextInput(
-        label="Alıcı botun kanal ID'si",
-        placeholder="Örn: 123456789012345678",
-        style=discord.TextStyle.short,
-        max_length=25,
-        required=True,
+    @discord.ui.button(
+        label="Yerlerini Değiştir", style=discord.ButtonStyle.secondary, emoji="🔄"
     )
-    verici_input = discord.ui.TextInput(
-        label="Verici botun kanal ID'si",
-        placeholder="Örn: 987654321098765432",
-        style=discord.TextStyle.short,
-        max_length=25,
-        required=True,
-    )
+    async def takas(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.alici_id, self.verici_id = self.verici_id, self.alici_id
+        await interaction.response.edit_message(
+            embed=_onay_embed(self.guild_id, self.alici_id, self.verici_id),
+            view=KopruOnayView(self.guild_id, self.alici_id, self.verici_id),
+        )
 
-    async def on_submit(self, interaction: discord.Interaction):
-        alici_raw = self.alici_input.value.strip()
-        verici_raw = self.verici_input.value.strip()
+    @discord.ui.button(label="İptal", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def iptal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="İptal edildi.", embed=None, view=None)
 
-        if not (alici_raw.isdigit() and verici_raw.isdigit()):
+
+async def _dinlemeyi_ac(
+    guild_id: int, sahip_id: int, etkilesim: discord.Interaction | None
+) -> str:
+    """Kayitli kanallarla yayini yeniden baslatir."""
+    ayar = SON_AYARLAR.get(guild_id)
+    if ayar is None:
+        return "ℹ️ Önce `/kopru-ac` ile iki odayı seç."
+
+    async with _kilit(guild_id):
+        kopru = KOPRULER.get(guild_id)
+        if kopru is not None and kopru.aktif:
+            return "ℹ️ Müzik zaten çalıyor."
+
+        if kopru is None:
+            kopru = Kopru(guild_id, ayar["alici"], ayar["verici"], sahip_id=sahip_id)
+        else:
+            # Verici odadan ayrilmis olabilir; alici baglantisini tekrar kullaniriz
+            kopru.alici_kanal_id = ayar["alici"]
+            kopru.verici_kanal_id = ayar["verici"]
+            kopru.sahip_id = sahip_id
+        kopru.panel_etkilesimi = etkilesim
+        KOPRULER[guild_id] = kopru
+        try:
+            await kopruyu_kur(kopru)
+        except Exception as exc:
+            kopru.aktif = False
+            KOPRULER.pop(guild_id, None)
+            log.exception("[%s] yayin acilamadi", guild_id)
+            return f"⚠️ Bağlantı hatası: `{type(exc).__name__}: {exc}`"
+
+    return "▶️ **Müzik başladı.**"
+
+
+class MuzikPanelView(discord.ui.View):
+    """Yayini acip kapatan gizli isimli secim menusu."""
+
+    def __init__(self, guild_id: int, sahip_id: int) -> None:
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.sahip_id = sahip_id
+
+        secim = discord.ui.Select(
+            placeholder="Müzik kontrolü...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="Müziği Başlat",
+                    value="baslat",
+                    emoji="▶️",
+                    description="Yayını açar",
+                ),
+                discord.SelectOption(
+                    label="Müziği Durdur",
+                    value="durdur",
+                    emoji="⏸️",
+                    description="Yayını kapatır",
+                ),
+            ],
+        )
+        secim.callback = self._secildi
+        self.add_item(secim)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.sahip_id:
             await interaction.response.send_message(
-                "❌ Kanal ID'leri sadece rakamlardan oluşmalı. Tekrar `/kopru-ac` yazıp dene.",
+                "Bu panel başkasına ait.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _secildi(self, interaction: discord.Interaction) -> None:
+        degerler = (interaction.data or {}).get("values") or []
+        if not degerler or interaction.guild_id is None:
+            return
+
+        if degerler[0] == "baslat":
+            kopru = KOPRULER.get(self.guild_id)
+            if kopru is not None and kopru.aktif:
+                await interaction.response.send_message(
+                    "ℹ️ Müzik zaten çalıyor.", ephemeral=True
+                )
+                return
+            if SON_AYARLAR.get(self.guild_id) is None:
+                await interaction.response.send_message(
+                    "ℹ️ Önce `/kopru-ac` ile iki odayı seç.", ephemeral=True
+                )
+                return
+            # Yayini acmak sifreye bagli; menu -> sifre -> baslat
+            await interaction.response.send_modal(
+                SifreModal(
+                    guild_id=self.guild_id,
+                    sahip_id=interaction.user.id,
+                    amac="baslat",
+                )
+            )
+            return
+
+        await interaction.response.defer()
+        kopru = KOPRULER.get(self.guild_id)
+        if kopru is None or not kopru.aktif:
+            sonuc = "ℹ️ Müzik zaten durmuş."
+        else:
+            await kopruyu_kapat(kopru)
+            sonuc = "⏸️ **Müzik durduruldu.**"
+
+        await interaction.edit_original_response(
+            content=sonuc,
+            embed=_panel_embed(self.guild_id),
+            view=MuzikPanelView(self.guild_id, self.sahip_id),
+        )
+
+
+class SifreModal(discord.ui.Modal, title="🔒 Şifre Gerekli"):
+    """Kopruyu acmadan once sifre sorar. Sifre dogruysa secime gecer."""
+
+    sifre = discord.ui.TextInput(
+        label="Şifre",
+        placeholder="Şifreyi buraya yaz",
+        required=True,
+        max_length=64,
+    )
+
+    def __init__(self, *, guild_id: int, sahip_id: int, amac: str) -> None:
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.sahip_id = sahip_id
+        self.amac = amac
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        girilen = (self.sifre.value or "").strip()
+        if girilen != KOPRU_SIFRE:
+            log.info(
+                "[%s] yanlis sifre denemesi: %s",
+                self.guild_id,
+                getattr(interaction.user, "id", "?"),
+            )
+            await interaction.response.send_message("❌ Şifre yanlış.", ephemeral=True)
+            return
+
+        if self.amac == "kurulum":
+            guild = interaction.guild
+            if guild is None or not _uygun_kanallar(bot_alici, guild):
+                await interaction.response.send_message(
+                    "❌ Alıcı botun görebildiği ses kanalı yok. Kanal izinlerini kontrol et.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                content="🔓 Şifre doğru. Alıcı odasını seç:",
+                embed=_kurulum_embed(self.guild_id, "alici", None, None),
+                view=KanalSecView(self.guild_id, "alici"),
                 ephemeral=True,
             )
             return
 
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                "❌ Bu komut sadece sunucu içinde çalışır.",
-                ephemeral=True,
-            )
-            return
-
-        alici_id = int(alici_raw)
-        verici_id = int(verici_raw)
-
-        embed = discord.Embed(
-            title="🎛️ Köprü Kontrol Menüsü",
-            description="Eşleşmeyi kontrol edip bağlantıyı başlatabilir veya kapatabilirsin.",
-            color=discord.Color.gold(),
-        )
-        embed.add_field(name="📥 Alıcı botun kanal ID'si", value=f"`{alici_id}`", inline=True)
-        embed.add_field(name="📤 Verici botun kanal ID'si", value=f"`{verici_id}`", inline=True)
-
-        await interaction.response.send_message(
-            embed=embed,
-            view=KopruKontrolView(alici_id, verici_id, interaction.guild_id),
-            ephemeral=True,
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        sonuc = await _dinlemeyi_ac(self.guild_id, self.sahip_id, interaction)
+        await interaction.edit_original_response(
+            content=sonuc,
+            embed=_panel_embed(self.guild_id),
+            view=MuzikPanelView(self.guild_id, self.sahip_id),
         )
 
 
@@ -609,12 +1133,29 @@ bot_verici = commands.Bot(command_prefix="!", intents=intents)
 _senkronize_edildi = False
 
 
-@bot_alici.tree.command(name="kopru-ac", description="Kanal ID'lerini girip ses köprüsü menüsünü açar")
+@bot_alici.tree.command(name="kopru-ac", description="Ses kanallarını listeden seçip köprüyü açar")
 async def kopru_ac(interaction: discord.Interaction):
-    if interaction.guild_id is None:
-        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+    if interaction.guild_id is None or interaction.guild is None:
+        await interaction.response.send_message(
+            "❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True
+        )
         return
-    await interaction.response.send_modal(KopruModal())
+
+    if not _uygun_kanallar(bot_alici, interaction.guild):
+        await interaction.response.send_message(
+            "❌ Alıcı botun görebildiği ses kanalı yok. Kanal izinlerini kontrol et.",
+            ephemeral=True,
+        )
+        return
+
+    # Once sifre sorulur; dogruysa kanal secim menusu gelir.
+    await interaction.response.send_modal(
+        SifreModal(
+            guild_id=interaction.guild_id,
+            sahip_id=interaction.user.id,
+            amac="kurulum",
+        )
+    )
 
 
 @bot_alici.tree.command(name="kopru-dur", description="Aktif ses köprüsünü kapatır")
@@ -631,6 +1172,69 @@ async def kopru_dur(interaction: discord.Interaction):
     await interaction.edit_original_response(content="🛑 Köprü kapatıldı, botlar odalardan ayrıldı.")
 
 
+@bot_alici.tree.command(name="muzik-panel", description="Müzik kontrol panelini açar (sadece sana görünür)")
+async def muzik_panel(interaction: discord.Interaction):
+    if interaction.guild_id is None:
+        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        content="Kontroller aşağıda — bu mesajı senden başkası görmez.",
+        embed=_panel_embed(interaction.guild_id),
+        view=MuzikPanelView(interaction.guild_id, interaction.user.id),
+        ephemeral=True,
+    )
+
+
+@bot_alici.tree.command(name="muzik-cal", description="Alıcı odada şarkı çalar")
+@discord.app_commands.describe(arama="Şarkı adı veya YouTube bağlantısı")
+async def muzik_cal(interaction: discord.Interaction, arama: str):
+    if interaction.guild is None or interaction.guild_id is None:
+        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    guild = interaction.guild
+    kopru = KOPRULER.get(guild.id)
+    kanal = None
+    if kopru is not None and kopru.aktif:
+        aday = guild.get_channel(kopru.alici_kanal_id)
+        if isinstance(aday, discord.VoiceChannel):
+            kanal = aday
+    if kanal is None:
+        uye = guild.get_member(interaction.user.id)
+        ses = getattr(uye, "voice", None) if uye is not None else None
+        if ses is not None and isinstance(ses.channel, discord.VoiceChannel):
+            kanal = ses.channel
+    if kanal is None:
+        await interaction.edit_original_response(
+            content="❌ Çalacak oda yok. Önce `/kopru-ac` ile oda seç ya da bir ses kanalına gir."
+        )
+        return
+
+    try:
+        muzik = await _muzik_cal(guild, kanal, arama)
+    except Exception as exc:
+        log.exception("[%s] muzik calinamadi", guild.id)
+        await interaction.edit_original_response(
+            content=f"⚠️ Müzik çalınamadı: `{type(exc).__name__}: {exc}`"
+        )
+        return
+
+    await interaction.edit_original_response(
+        content=f"🎵 **{muzik.baslik}** — {kanal.mention} odasında çalıyor."
+    )
+
+
+@bot_alici.tree.command(name="muzik-kes", description="Çalan müziği keser")
+async def muzik_kes(interaction: discord.Interaction):
+    if interaction.guild_id is None:
+        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+        return
+    _muzik_durdur(interaction.guild_id)
+    await interaction.response.send_message("⏹️ Müzik kesildi.", ephemeral=True)
+
+
 @bot_alici.event
 async def on_ready():
     global _senkronize_edildi
@@ -639,7 +1243,9 @@ async def on_ready():
         try:
             await bot_alici.tree.sync()
             _senkronize_edildi = True
-            log.info("[/kopru-ac ve /kopru-dur senkronize edildi]")
+            log.info(
+                "[/kopru-ac, /kopru-dur, /muzik-panel, /muzik-cal, /muzik-kes senkronize edildi]"
+            )
         except Exception as exc:
             log.error("komut senkronizasyonu basarisiz: %s: %s", type(exc).__name__, exc)
 
@@ -647,6 +1253,42 @@ async def on_ready():
 @bot_verici.event
 async def on_ready():
     log.info("[VERICI] giris yapildi: %s", bot_verici.user)
+
+
+@bot_verici.event
+async def on_voice_state_update(member, before, after):
+    """Odaya giren/cikan kisilere gore yayini yonetir.
+
+    * Sahip (hoparloru dinleyen) odadan cikarsa: verici bot da cikar,
+      alici/muzik bot odada kalir.
+    * Verici odaya baska biri girerse: gizli dinleme durur.
+    """
+    eski = before.channel
+    yeni = after.channel
+    if member.bot or (eski is None and yeni is None):
+        return
+
+    sunucu = yeni if yeni is not None else eski
+    kopru = KOPRULER.get(sunucu.guild.id)
+    if kopru is None or not kopru.aktif:
+        return
+
+    # 1) Yayini dinleyen sahip odadan cikti -> sadece verici bot ayrilir
+    if kopru.sahip_id is not None and member.id == kopru.sahip_id:
+        if eski is not None and eski.id == kopru.verici_kanal_id:
+            if yeni is None or yeni.id != kopru.verici_kanal_id:
+                await _vericiyi_ayir(kopru, "sahip odadan cikti")
+        return
+
+    # 2) Verici odaya baskasi girdi -> yayin durur
+    if yeni is None:
+        return
+    if eski is not None and eski.id == yeni.id:
+        return
+    if yeni.id != kopru.verici_kanal_id:
+        return
+
+    await _otomatik_durdur(kopru, member)
 
 
 async def main() -> None:
@@ -659,6 +1301,10 @@ async def main() -> None:
     if not TOKEN_1 or not TOKEN_2:
         log.critical("TOKEN_1 ve TOKEN_2 ortam degiskenlerinin ikisi de gerekli.")
         raise SystemExit(1)
+    if MUZIK_FFMPEG is None:
+        log.warning("muzik devre disi (paket eksik): %s", _MUZIK_HATASI)
+    else:
+        log.info("muzik hazir, ffmpeg: %s", MUZIK_FFMPEG)
 
     threading.Thread(target=run_flask, daemon=True).start()
 
