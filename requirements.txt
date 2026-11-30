@@ -8,3 +8,12 @@ davey>=0.1.6,<0.2
 
 # Render / UptimeRobot icin saglik sunucusu
 Flask>=3.0,<4
+
+# Muzik: YouTube arama/cozme
+yt-dlp>=2024.3.10
+
+# Muzik: sunucuda ffmpeg kurmaya gerek kalmadan calisan ffmpeg ikilisi
+imageio-ffmpeg>=0.4.9
+
+# Sesli komut: Turkce konusma tanima (ucretsiz, anahtarsiz, yerel model)
+vosk>=0.3.45
