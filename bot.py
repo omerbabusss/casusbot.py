@@ -8,14 +8,13 @@ Alici bot ayrica ayni kanalda muzik calabilir; kendi caldigi muzik tekrar
 dinlenip kopruye gitmez (bot kendi sesini almaz).
 
 Komutlar:
-  /kopru-ac  : once sifre sorar, sonra iki odayi listeden secip kopruyu kurar
-  /kopru-dur : kopruyu kapatir
-  /muzik-cal : sarki adi (veya YouTube linki) ile muzik calar
-  /muzik-kes : calan muzigi keser
-
-Sesli komutlar (mikrofon): alici bot kanalda dinlerken "hey pvs bot ..."
-  dediginizde komutu uygular. Sadece gercek kisilerin mikrofonu dinlenir;
-yayin/kamera sesi ve botlar yok sayilir.
+  /kopru-ac    : once sifre sorar, sonra iki odayi listeden secip kopruyu kurar
+  /kopru-dur   : kopruyu kapatir (muzik ve kuyruk da temizlenir)
+  /muzik-cal   : sarki adi ya da YouTube/Spotify/Deezer/Apple Music linki ile
+                 calar; o an muzik caliyorsa sarki siraya eklenir
+  /muzik-kes   : calan muzigi keser ve kuyrugu temizler
+  /muzik-ses   : ses seviyesini ayarlar (0 sessiz, 100 normal, 200 en yuksek)
+  /muzik-durum : calan sarkiyi, gecen sureyi, sesi ve kuyrugu gosterir
 
 Muzik paneli slash komutu degildir: kopru otomatik kapaninca (odaya biri
  girince) sadece sahibine DM'den gelir; once sifre, sonra "Muzigi Baslat".
@@ -24,11 +23,11 @@ Muzik paneli slash komutu degildir: kopru otomatik kapaninca (odaya biri
 from __future__ import annotations
 
 import asyncio
+import collections
 import difflib
 import json
 import logging
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -38,8 +37,13 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
-import zipfile
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    import audioop  # PCM karistirmayi C'de yapar (cok daha hizli)
+except Exception:  # pragma: no cover - Python 3.13'te kaldirildi
+    audioop = None
 
 import discord
 from discord.ext import commands
@@ -152,28 +156,14 @@ FRAME_MS = 20              # Discord'un ses kare suresi
 FRAME_BYTES = ORNEKLEME * KANAL_SAYISI * ORNEK_BOYUTU * FRAME_MS // 1000  # 3840
 SESSIZ_FRAME = b"\x00" * FRAME_BYTES
 
-MAKS_TAMPON = FRAME_BYTES * 16  # konusmaci basina ~320 ms; jitteri yutar, gecikmeyi sinirli tutar
-JITTER_BOSLUK = 0.06            # bu kadar ses gelmezse konusma bitti sayilir
+MAKS_TAMPON = FRAME_BYTES * 24  # konusmaci basina ~480 ms; jitteri yutar, kesilme yapmaz
+JITTER_BOSLUK = 0.08            # bu kadar ses gelmezse konusma bitti sayilir
 TAMPON_OMRU = 4.0               # sesi kesilen konusmaciyi bu sure sonra unut
 YENIDEN_DENEME_SINIRI = 5
 
-# ------------------------------------------------------ sesli komut ayarlari
-
-SESLI_KOMUT = (os.environ.get("SESLI_KOMUT") or "1").strip().lower() not in (
-    "0",
-    "false",
-    "hayir",
-    "kapali",
-)
-STT_ORNEKLEME = 16000       # Vosk 16 kHz mono ister
-STT_ESIK = 700              # 16-bit tepe esigi; altindaki kareler sessiz sayilir
-STT_SESSIZLIK = 0.75        # bu kadar sessizlik olursa komut bitti
-STT_EN_KISA = 0.55          # bundan kisa parcalar tanimaya gitmez
-STT_EN_UZUN = 7.0           # bundan uzun konusma zorla kesilip gonderilir
-STT_ON_RULO = 0.30          # konusma baslamadan once tutulan tampon
-
 SES_SEVIYESI: dict[int, float] = {}     # sunucu -> muzik sesi (1.0 = normal)
 KUYRUK: dict[int, list[str]] = {}       # sunucu -> siradaki sarki istekleri
+KUYRUK_SINIRI = 10                      # sunucu basina en fazla bekleyen sarki
 
 # ------------------------------------------------------------ web sunucusu
 
@@ -194,27 +184,35 @@ def run_flask() -> None:
 
 
 def _karistir(hedef: bytes, eklenecek: bytes) -> bytes:
-    """Iki PCM karesini toplar; tasarsa kirpmak yerine tum kareyi kisar.
+    """Iki PCM karesini toplar; tasarsa kirpmak yerine kareyi hafifce kisar.
 
-    Eski surum 32767'de sert kirpiyordu: iki-uc kisi ayni anda konusunca
-    ses surekli tavana vurup cizirti/patlama yapiyordu. Simdi tepe noktasi
-    olculuyor ve sadece tasan kareler oransal olarak kisiliyor (limiter).
+    Eski surum ornek ornek Python dongusuyle topluyordu: her 20 ms'de 960
+    ornek islemek Render'in 0.1 CPU'lu makinesinde oynatmayi geciktirip sesi
+    kesiyordu. audioop ayni isi C'de yapiyor.
     """
-    adet = min(len(hedef), len(eklenecek)) // 2
+    adet = min(len(hedef), len(eklenecek))
     if adet <= 0:
         return hedef
-    sol = array("h")
-    sol.frombytes(hedef[: adet * 2])
-    sag = array("h")
-    sag.frombytes(eklenecek[: adet * 2])
-    # Toplamlar gecici listede tutulur: 32767'yi asan deger array('h') icine
-    # yazilamaz, once kisip sonra yazmak gerekir.
-    toplam = [sol[i] + sag[i] for i in range(adet)]
-    tepe = max(max(toplam), -min(toplam))
-    if tepe > 32000:
-        olcek = 32000 / tepe
-        toplam = [int(t * olcek) for t in toplam]
-    return array("h", toplam).tobytes()
+    hedef = hedef[:adet]
+    eklenecek = eklenecek[:adet]
+
+    if audioop is None:
+        # Yedek yol (audioop yoksa): saf Python toplama + yumusak limiter.
+        sol = array("h")
+        sol.frombytes(hedef)
+        sag = array("h")
+        sag.frombytes(eklenecek)
+        toplam = [sol[i] + sag[i] for i in range(adet // 2)]
+        tepe = max(max(toplam), -min(toplam))
+        if tepe > 32000:
+            olcek = 32000 / tepe
+            toplam = [int(t * olcek) for t in toplam]
+        return array("h", toplam).tobytes()
+
+    karisim = audioop.add(hedef, eklenecek, 2)
+    if audioop.max(karisim, 2) >= 32700:
+        karisim = audioop.mul(karisim, 2, 0.85)
+    return karisim
 
 
 def _yumusat(parca: bytes, *, giris: bool, ms: int = 3) -> bytes:
@@ -260,42 +258,6 @@ def _sadelestir(metin: str) -> str:
     metin = "".join(k for k in metin if not unicodedata.combining(k))
     metin = re.sub(r"[^a-z0-9 ]+", " ", metin)
     return re.sub(r"\s+", " ", metin).strip()
-
-
-_DOLGU_BAS = {
-    "su",
-    "bu",
-    "bana",
-    "beni",
-    "lutfen",
-    "simdi",
-    "hemen",
-    "bir",
-    "muzik",
-    "muzigi",
-    "sarki",
-    "sarkiyi",
-    "parca",
-    "parcayi",
-    "biraz",
-    "yine",
-    "tekrar",
-}
-_DOLGU_SON = {"yi", "i", "u", "ni", "nu", "ye", "ya"}
-
-
-def _bastan_temizle(metin: str) -> str:
-    kelimeler = (metin or "").split()
-    while kelimeler and kelimeler[0] in _DOLGU_BAS:
-        kelimeler.pop(0)
-    return " ".join(kelimeler).strip()
-
-
-def _sonek_temizle(metin: str) -> str:
-    kelimeler = (metin or "").split()
-    while kelimeler and kelimeler[-1] in _DOLGU_SON:
-        kelimeler.pop()
-    return " ".join(kelimeler).strip()
 
 
 class KopruKaynagi(discord.AudioSource):
@@ -350,7 +312,7 @@ class KopruKaynagi(discord.AudioSource):
         if not self._aktif:
             return SESSIZ_FRAME
         simdi = time.monotonic()
-        karisim: bytes | None = None
+        parcalar: list[bytes] = []
         with self._kilit:
             for kullanici_id, tampon in list(self._tamponlar.items()):
                 if len(tampon) == 0:
@@ -375,8 +337,15 @@ class KopruKaynagi(discord.AudioSource):
                     parca += b"\x00" * (FRAME_BYTES - len(parca))
                 else:
                     continue
-                karisim = parca if karisim is None else _karistir(karisim, parca)
-        return karisim if karisim is not None else SESSIZ_FRAME
+                parcalar.append(parca)
+
+        if not parcalar:
+            return SESSIZ_FRAME
+        # Karistirma kilit disinda: ses thread'i beklemesin, paket birikmesin.
+        karisim = parcalar[0]
+        for parca in parcalar[1:]:
+            karisim = _karistir(karisim, parca)
+        return karisim
 
     def is_opus(self) -> bool:
         return False
@@ -398,12 +367,10 @@ if voice_recv is not None:
             self,
             kaynak: KopruKaynagi | None,
             yoksayilan_id: int | None = None,
-            sunucu_id: int | None = None,
         ) -> None:
             super().__init__()
             self.kaynak = kaynak
             self.yoksayilan_id = yoksayilan_id
-            self.sunucu_id = sunucu_id
 
         def wants_opus(self) -> bool:
             return False
@@ -418,10 +385,6 @@ if voice_recv is not None:
                 return
             if self.kaynak is not None:
                 self.kaynak.pcm_ekle(user.id, pcm)
-            # Sesli komutlar sadece gercek mikrofonlardan gelir: yayin/kamera
-            # sesi ve botlar dinlenmez.
-            if SESLI_KOMUT and self.sunucu_id is not None and _mikrofon_mu(user):
-                ASISTAN.pcm_ekle(self.sunucu_id, user.id, pcm)
 
         def cleanup(self) -> None:
             pass
@@ -452,6 +415,36 @@ class Muzik:
 MUZIKLER: dict[int, Muzik] = {}
 
 
+def _caliyor(sunucu_id: int) -> Muzik | None:
+    """Su an gercekten calan muzigi doner; bosta ise None."""
+    muzik = MUZIKLER.get(sunucu_id)
+    if muzik is None:
+        return None
+    try:
+        if muzik.vc.is_playing():
+            return muzik
+    except Exception:
+        return None
+    return None
+
+
+def _ses_ayarla(muzik: Muzik, oran: float) -> bool:
+    """Calan muzigin sesini aninda degistirir (kaynak sarmalini gezer)."""
+    kaynak: object | None = muzik.kaynak
+    while kaynak is not None:
+        if isinstance(kaynak, discord.PCMVolumeTransformer):
+            kaynak.volume = oran
+            return True
+        kaynak = getattr(kaynak, "ic", None)
+    return False
+
+
+def _sure_yazi(saniye: float) -> str:
+    """Saniyeyi d:k seklinde yazar."""
+    toplam = max(0, int(saniye))
+    return f"{toplam // 60}:{toplam % 60:02d}"
+
+
 _YTDLP_TEMEL = {
     "quiet": True,
     "no_warnings": True,
@@ -460,47 +453,138 @@ _YTDLP_TEMEL = {
     "skip_download": True,
     "format": "bestaudio/best",
     "nocheckcertificate": True,
-    "socket_timeout": 20,
-    "retries": 2,
+    "socket_timeout": 15,
+    "retries": 1,
+    "extractor_retries": 1,
 }
 
 # YouTube bazi IP'lerde sadece bazi istemcilere ses veriyor; sirayla hepsi
 # denenir ("Sign in to confirm you're not a bot" hatasinin tek caresi bu).
 _ISTEMCILER = (
-    ("default", "android_vr"),
-    ("ios", "android"),
-    ("web_embedded", "tv_samsung", "mweb"),
-    ("tv", "web_safari"),
+    ("android_vr", "tv_embedded", "web_music"),
+    ("ios", "android", "mweb"),
+    ("tv", "web_safari", "web_embedded"),
+    ("default",),
 )
+
+# Ayni sarki ikinci kez istenince aramayi bastan yapmamak icin onbellek.
+_ONBELLEK: "collections.OrderedDict[str, tuple[float, str, str]]" = collections.OrderedDict()
+ONBELLEK_OMRU = 900.0     # 15 dakika; yt-dlp akis adresleri saatlerce gecerli
+ONBELLEK_SINIRI = 80
+
+
+def _onbellek_al(anahtar: str) -> tuple[str, str] | None:
+    kayit = _ONBELLEK.get(anahtar)
+    if not kayit:
+        return None
+    zaman, adres, baslik = kayit
+    if time.monotonic() - zaman > ONBELLEK_OMRU:
+        _ONBELLEK.pop(anahtar, None)
+        return None
+    _ONBELLEK.move_to_end(anahtar)
+    return adres, baslik
+
+
+def _onbellek_koy(anahtar: str, adres: str, baslik: str) -> None:
+    if not anahtar:
+        return
+    _ONBELLEK[anahtar] = (time.monotonic(), adres, baslik)
+    _ONBELLEK.move_to_end(anahtar)
+    while len(_ONBELLEK) > ONBELLEK_SINIRI:
+        _ONBELLEK.popitem(last=False)
 
 
 def _ytdlp(ek: dict | None = None) -> "yt_dlp.YoutubeDL":
     return yt_dlp.YoutubeDL({**_YTDLP_TEMEL, **(ek or {})})
 
 
-def _deezer_duzelt(sorgu: str) -> str | None:
+def _json_al(adres: str, timeout: float = 6.0):
+    with urllib.request.urlopen(adres, timeout=timeout) as yanit:
+        return json.load(yanit)
+
+
+def _deezer_duzelt(sorgu: str) -> list[str]:
     """Sarki adini Deezer'in ucretsiz (anahtarsiz) aramasiyla duzeltir.
 
     "ceza sus" gibi eksik yazimlarda dogru sanatci/sarki adini bulup YouTube
     aramasini duzeltiyor; Turkce sarkilarda isabeti ciddi artiriyor.
     """
     try:
-        adres = "https://api.deezer.com/search?limit=3&q=" + urllib.parse.quote(sorgu)
-        with urllib.request.urlopen(adres, timeout=8) as yanit:
-            veri = json.load(yanit)
+        veri = _json_al("https://api.deezer.com/search?limit=5&q=" + urllib.parse.quote(sorgu))
     except Exception as exc:
         log.info("deezer sorgusu atlandi: %s", str(exc)[:120])
-        return None
+        return []
 
+    adlar: list[str] = []
     for kayit in veri.get("data") or []:
         baslik = (kayit.get("title") or "").strip()
         sanatci = ((kayit.get("artist") or {}).get("name") or "").strip()
-        if baslik and sanatci:
-            return f"{sanatci} {baslik}"
+        if not baslik:
+            continue
+        ad = f"{sanatci} {baslik}".strip()
+        if ad and all(_sadelestir(ad) != _sadelestir(v) for v in adlar):
+            adlar.append(ad)
+        if len(adlar) >= 3:
+            break
+    return adlar
+
+
+def _itunes_duzelt(sorgu: str) -> list[str]:
+    """iTunes aramasi (anahtarsiz): Deezer'da olmayan sarkilari da bulur."""
+    try:
+        veri = _json_al(
+            "https://itunes.apple.com/search?media=music&entity=song&limit=5&term="
+            + urllib.parse.quote(sorgu)
+        )
+    except Exception as exc:
+        log.info("itunes sorgusu atlandi: %s", str(exc)[:120])
+        return []
+
+    adlar: list[str] = []
+    for kayit in veri.get("results") or []:
+        baslik = (kayit.get("trackName") or "").strip()
+        sanatci = (kayit.get("artistName") or "").strip()
+        if not baslik:
+            continue
+        ad = f"{sanatci} {baslik}".strip()
+        if ad and all(_sadelestir(ad) != _sadelestir(v) for v in adlar):
+            adlar.append(ad)
+        if len(adlar) >= 3:
+            break
+    return adlar
+
+
+def _link_cevir(link: str) -> str | None:
+    """Spotify/Deezer/Apple Music linkini aranabilir sarki adina cevirir.
+
+    Bu servislerin sarkilari yt-dlp ile calinamaz; sarki adini bulup ayni
+    parcayi YouTube/SoundCloud'dan caliyoruz. Diger linklerde None doner
+    (dogrudan calinir).
+    """
+    alt = link.lower()
+    try:
+        if "open.spotify.com" in alt:
+            veri = _json_al("https://open.spotify.com/oembed?url=" + urllib.parse.quote(link, safe=""))
+            ad = f"{veri.get('author_name') or ''} {veri.get('title') or ''}".strip()
+            return ad or None
+        if "deezer.com" in alt:
+            veri = _json_al("https://api.deezer.com/oembed?url=" + urllib.parse.quote(link, safe=""))
+            ad = f"{veri.get('author_name') or ''} {veri.get('title') or ''}".strip()
+            return ad or None
+        if "music.apple.com" in alt:
+            parca = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("i")
+            if parca:
+                veri = _json_al("https://itunes.apple.com/lookup?id=" + urllib.parse.quote(parca[0]))
+                for kayit in veri.get("results") or []:
+                    ad = f"{kayit.get('artistName') or ''} {kayit.get('trackName') or ''}".strip()
+                    if ad:
+                        return ad
+    except Exception as exc:
+        log.info("link cevrilemedi: %s", str(exc)[:120])
     return None
 
 
-def _ara(kaynak: str, sorgu: str, adet: int = 10) -> list[dict]:
+def _ara(kaynak: str, sorgu: str, adet: int = 20) -> list[dict]:
     """Arama sonuclarini baslik/sure bilgisiyle doner (video indirmeden)."""
     with _ytdlp({"extract_flat": True}) as ytdl:
         bilgi = ytdl.extract_info(f"{kaynak}{adet}:{sorgu}", download=False)
@@ -509,25 +593,50 @@ def _ara(kaynak: str, sorgu: str, adet: int = 10) -> list[dict]:
     return [k for k in (bilgi.get("entries") or []) if k]
 
 
-def _en_iyi_aday(adaylar: list[dict], sorgu: str) -> dict | None:
-    """Baslik benzerligine ve sureye gore en uygun sonucu secer."""
+def _en_iyi_adaylar(adaylar: list[dict], sorgu: str, adet: int = 4) -> list[dict]:
+    """Baslik benzerligine ve sureye gore en uygun sonuclari siralar."""
     hedef = _sadelestir(sorgu)
-    en_iyi: dict | None = None
-    en_puan = 0.0
+    hedef_kelime = set(hedef.split())
+    puanli: list[tuple[float, dict]] = []
     for aday in adaylar:
         baslik = aday.get("title") or ""
         if not baslik:
             continue
-        puan = difflib.SequenceMatcher(None, hedef, _sadelestir(baslik)).ratio()
+        sade_baslik = _sadelestir(baslik)
+        puan = difflib.SequenceMatcher(None, hedef, sade_baslik).ratio()
+        # Kelime ortusmesi de sayilir: kisa sorguda alakasiz uzun klipler
+        # one cikmasin.
+        if hedef_kelime:
+            kesisim = len(hedef_kelime & set(sade_baslik.split())) / len(hedef_kelime)
+            puan = puan * 0.7 + kesisim * 0.3
+        if sade_baslik.startswith(hedef):
+            puan += 0.06          # "ceza sus" -> "Ceza - Sus (Official Video)"
+        if any(
+            k in sade_baslik
+            for k in (
+                "remix",
+                "cover",
+                "live",
+                "slowed",
+                "8d",
+                "nightcore",
+                "karaoke",
+                "instrumental",
+                "reaction",
+                "1 hour",
+                "10 saat",
+            )
+        ):
+            puan -= 0.18           # asil sarki varken remix/cover secilmesin
         sure = aday.get("duration") or 0
         if sure:
             if sure < 25 or sure > 900:
-                puan -= 0.30          # kisa reklam / 15 dakikalik mix
+                puan -= 0.35          # kisa reklam / 15 dakikalik mix
             elif 60 <= sure <= 480:
-                puan += 0.06
-        if puan > en_puan:
-            en_iyi, en_puan = aday, puan
-    return en_iyi
+                puan += 0.08
+        puanli.append((puan, aday))
+    puanli.sort(key=lambda x: x[0], reverse=True)
+    return [aday for _, aday in puanli[:adet]]
 
 
 def _aday_adresi(aday: dict) -> str | None:
@@ -570,9 +679,10 @@ def _calinabilir(adres: str) -> dict | None:
 def _ses_bul(arama: str) -> tuple[str, str]:
     """Sarki adini arar ve dogrudan ses akisi adresini dondurur.
 
-    Sirasiyla: Deezer ile isim duzeltme -> YouTube'da 10 sonuc arasindan en
-    uygunu -> YouTube istemci yedekleri -> SoundCloud. yt-dlp bloklayan bir
-    islem oldugu icin cagiran taraf thread'e atar.
+    Sirayla: onbellek -> link cevirme (Spotify/Deezer/Apple Music) -> Deezer
+    ve iTunes ile isim duzeltme -> YouTube'da 20 sonucun en iyi 4 adayi ->
+    SoundCloud. yt-dlp bloklayan bir islem oldugu icin cagiran taraf thread'e
+    atar.
     """
     if not _muzik_hazirla() or yt_dlp is None:
         raise RuntimeError(f"Muzik paketleri kurulu degil: {_MUZIK_HATASI}")
@@ -581,49 +691,58 @@ def _ses_bul(arama: str) -> tuple[str, str]:
     if not sorgu:
         raise RuntimeError("Sarki adi bos.")
 
+    anahtar = _sadelestir(sorgu)
+    hazir = _onbellek_al(anahtar)
+    if hazir is not None:
+        log.info("muzik onbellekten: %s", hazir[1][:60])
+        return hazir
+
+    bitis = time.monotonic() + 60.0
     son_hata: Exception | None = None
-    bitis = time.monotonic() + 45.0
 
-    # 1) Dogrudan link verildiyse sadece onu coz
+    # 1) Link verildiyse: YouTube dogrudan, diger servisler ada cevrilip aranir.
     if sorgu.lower().startswith(("http://", "https://")):
-        try:
-            bilgi = _calinabilir(sorgu)
-        except Exception as exc:
-            raise RuntimeError(f"Link calinamadi: {str(exc)[:180]}")
-        if not bilgi:
-            raise RuntimeError("Linkten ses akisi alinamadi.")
-        log.info("muzik kaynagi: %s", bilgi.get("extractor_key") or bilgi.get("extractor") or "?")
-        return bilgi["url"], (bilgi.get("title") or sorgu)
+        cevrilmis = _link_cevir(sorgu)
+        if cevrilmis:
+            log.info("link sarki adina cevrildi: %s", cevrilmis[:60])
+            sorgu = cevrilmis
+            anahtar = _sadelestir(sorgu)
+            hazir = _onbellek_al(anahtar)
+            if hazir is not None:
+                return hazir
+        else:
+            try:
+                bilgi = _calinabilir(sorgu)
+            except Exception as exc:
+                raise RuntimeError(f"Link calinamadi: {str(exc)[:180]}")
+            if not bilgi:
+                raise RuntimeError("Linkten ses akisi alinamadi.")
+            baslik = bilgi.get("title") or sorgu
+            _onbellek_koy(anahtar, bilgi["url"], baslik)
+            log.info("muzik kaynagi: %s", bilgi.get("extractor_key") or "?")
+            return bilgi["url"], baslik
 
-    # 2) Arama metinlerini hazirla: yazilan + Deezer'in duzelttigi
+    # 2) Arama metinleri: yazilan + Deezer/iTunes duzeltmeleri (paralel).
     aramalar = [sorgu]
-    duzeltilmis = _deezer_duzelt(sorgu)
-    if duzeltilmis and _sadelestir(duzeltilmis) != _sadelestir(sorgu):
-        aramalar.append(duzeltilmis)
-    for ek in (f"{sorgu} audio", f"{sorgu} sarki"):
-        aramalar.append(ek)
+    with ThreadPoolExecutor(max_workers=2) as havuz:
+        duzeltmeler = list(havuz.map(lambda f: f(sorgu), (_deezer_duzelt, _itunes_duzelt)))
+    for grup in duzeltmeler:
+        for ad in grup:
+            if all(_sadelestir(ad) != _sadelestir(v) for v in aramalar):
+                aramalar.append(ad)
+    denemeler = list(dict.fromkeys(aramalar))[:5]
 
-    for arama_metni in aramalar:
+    for arama_metni in denemeler:
         if time.monotonic() > bitis:
             break
         try:
-            adaylar = _ara("ytsearch", arama_metni)
+            adaylar = _ara("ytsearch", arama_metni, 20)
         except Exception as exc:
             son_hata = exc
             log.info("youtube aramasi basarisiz (%s): %s", arama_metni[:32], str(exc)[:120])
             continue
 
-        # En iyi 3 adayi sirayla dene
-        sirali: list[dict] = []
-        kalan = list(adaylar)
-        while kalan and len(sirali) < 3:
-            secilen = _en_iyi_aday(kalan, arama_metni)
-            if secilen is None:
-                break
-            sirali.append(secilen)
-            kalan.remove(secilen)
-
-        for aday in sirali:
+        for aday in _en_iyi_adaylar(adaylar, arama_metni, 4):
             adres = _aday_adresi(aday)
             if adres is None or time.monotonic() > bitis:
                 continue
@@ -633,27 +752,39 @@ def _ses_bul(arama: str) -> tuple[str, str]:
                 son_hata = exc
                 continue
             if bilgi and bilgi.get("url"):
+                baslik = bilgi.get("title") or aday.get("title") or sorgu
+                _onbellek_koy(anahtar, bilgi["url"], baslik)
                 log.info(
                     "muzik kaynagi: %s | %s",
                     bilgi.get("extractor_key") or "?",
-                    (bilgi.get("title") or "")[:60],
+                    baslik[:60],
                 )
-                return bilgi["url"], (bilgi.get("title") or sorgu)
+                return bilgi["url"], baslik
 
-    # 3) Son sans: SoundCloud
-    try:
-        adaylar = _ara("scsearch", duzeltilmis or sorgu, 5)
-        aday = _en_iyi_aday(adaylar, sorgu)
-        if aday is not None:
+    # 3) Son sans: SoundCloud (YouTube bloklasa bile genelde calar).
+    for arama_metni in denemeler[:2]:
+        if time.monotonic() > bitis:
+            break
+        try:
+            adaylar = _ara("scsearch", arama_metni, 10)
+        except Exception as exc:
+            son_hata = exc
+            log.info("soundcloud aramasi basarisiz: %s", str(exc)[:120])
+            continue
+        for aday in _en_iyi_adaylar(adaylar, arama_metni, 2):
             adres = _aday_adresi(aday)
-            if adres:
+            if not adres:
+                continue
+            try:
                 bilgi = _calinabilir(adres)
-                if bilgi and bilgi.get("url"):
-                    log.info("muzik kaynagi: soundcloud | %s", (bilgi.get("title") or "")[:60])
-                    return bilgi["url"], (bilgi.get("title") or sorgu)
-    except Exception as exc:
-        son_hata = exc
-        log.info("soundcloud basarisiz: %s", str(exc)[:120])
+            except Exception as exc:
+                son_hata = exc
+                continue
+            if bilgi and bilgi.get("url"):
+                baslik = bilgi.get("title") or aday.get("title") or sorgu
+                _onbellek_koy(anahtar, bilgi["url"], baslik)
+                log.info("muzik kaynagi: soundcloud | %s", baslik[:60])
+                return bilgi["url"], baslik
 
     raise RuntimeError(f"Sarki bulunamadi: {str(son_hata)[:180]}")
 
@@ -670,6 +801,34 @@ def _muzik_bitti(sunucu_id: int, kaynak: discord.AudioSource, hata: Exception | 
             _loop_calistir(_siradakini_cal(sunucu_id))
 
 
+def _bot_kanali(guild: discord.Guild) -> discord.VoiceChannel | None:
+    vc = guild.voice_client
+    kanal = getattr(vc, "channel", None) if vc is not None else None
+    return kanal if isinstance(kanal, discord.VoiceChannel) else None
+
+
+async def _siradakini_cal(sunucu_id: int) -> None:
+    """Kuyruktaki bir sonraki sarkiyi calar; calinamayanlari atlayip devam eder."""
+    while True:
+        kuyruk = KUYRUK.get(sunucu_id) or []
+        if not kuyruk:
+            return
+        guild = bot_alici.get_guild(sunucu_id)
+        if guild is None:
+            kuyruk.clear()
+            return
+        kanal = _bot_kanali(guild)
+        if kanal is None:
+            kuyruk.clear()
+            return
+        sorgu = kuyruk.pop(0)
+        try:
+            await _muzik_cal(guild, kanal, sorgu)
+            return
+        except Exception as exc:
+            log.info("[%s] siradaki sarki calinamadi (%s): %s", sunucu_id, sorgu[:40], exc)
+
+
 def _muzik_durdur(sunucu_id: int) -> None:
     muzik = MUZIKLER.pop(sunucu_id, None)
     if muzik is None:
@@ -681,6 +840,52 @@ def _muzik_durdur(sunucu_id: int) -> None:
         log.info("[%s] muzik kapatilamadi: %s", sunucu_id, exc)
 
 
+class YastikKaynak(discord.AudioSource):
+    """Yayinin onune 1 saniyelik yastik koyar.
+
+    Ag bir an durursa ffmpeg veri vermez ve discord.py bos kare yollar; muzik
+    tam o anda kesilir. Yastik bu bosluklari yutup kesilmeyi onluyor.
+    """
+
+    def __init__(self, ic: discord.AudioSource, saniye: float = 1.0) -> None:
+        self.ic = ic
+        self._adet = max(1, int(saniye * 1000 / FRAME_MS))
+        self._kuyruk: collections.deque[bytes] = collections.deque()
+        self._dolduruldu = False
+        self._bitti = False
+
+    def read(self) -> bytes:
+        if self._bitti and not self._kuyruk:
+            return b""
+        if not self._dolduruldu:
+            self._dolduruldu = True
+            for _ in range(self._adet):
+                parca = self.ic.read()
+                if not parca:
+                    self._bitti = True
+                    break
+                self._kuyruk.append(parca)
+        else:
+            parca = self.ic.read()
+            if parca:
+                self._kuyruk.append(parca)
+            else:
+                self._bitti = True
+        if not self._kuyruk:
+            return b""
+        return self._kuyruk.popleft()
+
+    def is_opus(self) -> bool:
+        return self.ic.is_opus()
+
+    def cleanup(self) -> None:
+        self._kuyruk.clear()
+        try:
+            self.ic.cleanup()
+        except Exception:
+            pass
+
+
 async def _muzik_cal(
     guild: discord.Guild, kanal: discord.VoiceChannel, arama: str
 ) -> Muzik:
@@ -690,16 +895,22 @@ async def _muzik_cal(
 
     adres, baslik = await asyncio.to_thread(_ses_bul, arama)
     vc = await _kanala_baglan(guild, kanal, dinleyici=True)
-    _asistani_dinlet(guild, vc)
 
-    kaynak = discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(
-            adres,
-            executable=ffmpeg,
-            before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            options="-vn",
-        ),
-        volume=SES_SEVIYESI.get(guild.id, 1.0),
+    kaynak: discord.AudioSource = YastikKaynak(
+        discord.PCMVolumeTransformer(
+            discord.FFmpegPCMAudio(
+                adres,
+                executable=ffmpeg,
+                # -nostdin: ffmpeg'in stdin beklemesini engeller (donma),
+                # -loglevel error: log boruya dolup oynatmayi kilitlemesin.
+                before_options=(
+                    "-nostdin -reconnect 1 -reconnect_streamed 1 "
+                    "-reconnect_delay_max 5"
+                ),
+                options="-vn -loglevel error",
+            ),
+            volume=SES_SEVIYESI.get(guild.id, 1.0),
+        )
     )
     if vc.is_playing():
         vc.stop()
@@ -885,7 +1096,6 @@ async def _dinlemeyi_baslat(kopru: Kopru) -> None:
     sink = KopruSink(
         kaynak,
         yoksayilan_id=bot_alici.user.id if bot_alici.user else None,
-        sunucu_id=kopru.sunucu_id,
     )
     kopru.sink = sink
     vc.listen(sink, after=lambda hata: _dinleme_bitti(kopru, nesil, hata))
@@ -955,6 +1165,7 @@ async def kopruyu_kapat(kopru: Kopru, *, odalardan_cik: bool = True) -> None:
     kopru.nesil += 1
     kopru.oynatma_nesil += 1
     _muzik_durdur(kopru.sunucu_id)
+    KUYRUK.pop(kopru.sunucu_id, None)
     await _baglantilari_temizle(kopru)
 
     if odalardan_cik:
@@ -1544,685 +1755,6 @@ class SifreModal(discord.ui.Modal, title="🔒 Şifre Gerekli"):
             return
 
 
-# --------------------------------------------------------- ses tanima (STT)
-
-vosk = None
-_VOSK_MODEL = None
-_VOSK_HATASI: Exception | None = None
-_vosk_kilit = threading.RLock()
-_vosk_denendi = False
-
-VOSK_MODEL_ADI = (os.environ.get("VOSK_MODEL") or "vosk-model-small-tr-0.3").strip()
-VOSK_KLASOR = (os.environ.get("VOSK_KLASOR") or "").strip() or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "vosk-model-tr"
-)
-VOSK_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_ADI}.zip"
-
-
-def _vosk_indir(hedef: str) -> bool:
-    """Turkce konusma modelini (35 MB) indirip klasore acar."""
-    arsiv_yolu = hedef + ".zip"
-    kok_klasor = os.path.dirname(hedef) or "."
-    log.info("konusma modeli indiriliyor: %s", VOSK_URL)
-    try:
-        with urllib.request.urlopen(VOSK_URL, timeout=180) as kaynak, open(arsiv_yolu, "wb") as dosya:
-            while True:
-                parca = kaynak.read(1 << 20)
-                if not parca:
-                    break
-                dosya.write(parca)
-        with zipfile.ZipFile(arsiv_yolu) as arsiv:
-            ilk = arsiv.namelist()[0].split("/")[0]
-            arsiv.extractall(kok_klasor)
-        cikti = os.path.join(kok_klasor, ilk)
-        if os.path.abspath(cikti) != os.path.abspath(hedef):
-            if os.path.isdir(hedef):
-                shutil.rmtree(hedef, ignore_errors=True)
-            os.replace(cikti, hedef)
-    except Exception as exc:
-        log.warning("konusma modeli indirilemedi: %s", exc)
-        return False
-    finally:
-        try:
-            os.remove(arsiv_yolu)
-        except OSError:
-            pass
-    log.info("konusma modeli hazir: %s", hedef)
-    return os.path.isdir(hedef)
-
-
-def _sesli_kur() -> bool:
-    """vosk paketini kurmayi dener (requirements guncellenmemis olsa bile)."""
-    log.info("vosk paketi eksik, kuruluyor...")
-    try:
-        sonuc = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "vosk>=0.3.45"],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-    except Exception as exc:
-        log.warning("vosk kurulamadi: %s", exc)
-        return False
-    if sonuc.returncode != 0:
-        log.warning("vosk kurulamadi (pip=%s): %s", sonuc.returncode, (sonuc.stderr or "")[-300:])
-        return False
-    return True
-
-
-def _stt_hazirla() -> bool:
-    """Modeli yukler; basarisiz olursa bot calismaya devam eder."""
-    global vosk, _VOSK_MODEL, _VOSK_HATASI, _vosk_denendi
-
-    if not SESLI_KOMUT:
-        return False
-    with _vosk_kilit:
-        if _VOSK_MODEL is not None:
-            return True
-        if _vosk_denendi:
-            return False
-        _vosk_denendi = True
-
-        sys.modules.pop("vosk", None)
-        try:
-            import vosk as _vosk_modul
-        except Exception as exc:
-            _VOSK_HATASI = exc
-            if not _sesli_kur():
-                log.warning("sesli komut kapali (vosk yok): %s", exc)
-                return False
-            sys.modules.pop("vosk", None)
-            try:
-                import vosk as _vosk_modul
-            except Exception as exc2:
-                _VOSK_HATASI = exc2
-                log.warning("sesli komut kapali (vosk yuklenemedi): %s", exc2)
-                return False
-
-        vosk = _vosk_modul
-        try:
-            vosk.SetLogLevel(-1)
-        except Exception:
-            pass
-
-        if not os.path.isdir(VOSK_KLASOR) and not _vosk_indir(VOSK_KLASOR):
-            _VOSK_HATASI = _VOSK_HATASI or RuntimeError("konusma modeli indirilemedi")
-            log.warning("sesli komut kapali: model yok")
-            return False
-
-        try:
-            _VOSK_MODEL = vosk.Model(VOSK_KLASOR)
-        except Exception as exc:
-            _VOSK_HATASI = exc
-            log.warning("sesli komut kapali (model yuklenemedi): %s", exc)
-            return False
-
-        log.info("sesli komut hazir (model: %s)", VOSK_MODEL_ADI)
-        return True
-
-
-def _16k(pcm48_stereo: bytes) -> bytes:
-    """48 kHz stereo PCM'i Vosk'un istedigi 16 kHz mono'ya indirir."""
-    if len(pcm48_stereo) < 6:
-        return b""
-    dizi = array("h")
-    dizi.frombytes(pcm48_stereo[: len(pcm48_stereo) - (len(pcm48_stereo) % 2)])
-    sol = dizi[0::2]
-    if not sol:
-        return b""
-    return sol[1::3].tobytes()
-
-
-def _tepe(pcm16: bytes) -> int:
-    dizi = array("h")
-    dizi.frombytes(pcm16)
-    if not dizi:
-        return 0
-    return max(max(dizi), -min(dizi))
-
-
-def _sessizligi_kirp(pcm16: bytes) -> bytes:
-    """Bastaki ve sondaki sessiz kareleri atar."""
-    dizi = array("h")
-    dizi.frombytes(pcm16)
-    adim = max(1, STT_ORNEKLEME // 50)  # 20 ms
-
-    bas = 0
-    while bas + adim <= len(dizi):
-        parca = dizi[bas : bas + adim]
-        if max(parca) >= STT_ESIK or -min(parca) >= STT_ESIK:
-            break
-        bas += adim
-
-    son = len(dizi)
-    while son - adim >= bas:
-        parca = dizi[son - adim : son]
-        if max(parca) >= STT_ESIK or -min(parca) >= STT_ESIK:
-            break
-        son -= adim
-
-    if son <= bas:
-        return b""
-    return dizi[bas:son].tobytes()
-
-
-def _yaziya_cevir(pcm16: bytes) -> str:
-    if vosk is None or _VOSK_MODEL is None:
-        return ""
-    with _vosk_kilit:
-        tanima = vosk.KaldiRecognizer(_VOSK_MODEL, STT_ORNEKLEME)
-        tanima.SetWords(False)
-        tanima.AcceptWaveform(pcm16)
-        sonuc = json.loads(tanima.FinalResult() or "{}")
-    return (sonuc.get("text") or "").strip()
-
-
-class SesliAsistan:
-    """Konusan kisilerin sesini toplayip komut metnine cevirir.
-
-    Her konusmaci icin ayri tampon tutar; sessizlik baslayinca parca tek
-    seferde tanimaya gonderilir (Render'in zayif CPU'sunda parca parca
-    cozumlemek daha da yavas olurdu).
-    """
-
-    def __init__(self) -> None:
-        self._kilit = threading.Lock()
-        self._tampon: dict[tuple[int, int], bytearray] = {}
-        self._son_ses: dict[tuple[int, int], float] = {}
-        self._isler: queue.Queue = queue.Queue(maxsize=4)
-        self._isci: threading.Thread | None = None
-        self._hazir = threading.Event()
-
-    def baslat(self) -> None:
-        if not _stt_hazirla():
-            return
-        self._hazir.set()
-        if self._isci is None:
-            self._isci = threading.Thread(target=self._dongu, name="sesli-asistan", daemon=True)
-            self._isci.start()
-            log.info("sesli komut dinleyicisi acildi.")
-
-    def pcm_ekle(self, sunucu_id: int, kullanici_id: int, pcm48: bytes) -> None:
-        if not self._hazir.is_set() or not pcm48:
-            return
-        pcm = _16k(pcm48)
-        if not pcm:
-            return
-
-        simdi = time.monotonic()
-        anahtar = (sunucu_id, kullanici_id)
-        gonderilecek: bytes | None = None
-
-        with self._kilit:
-            tampon = self._tampon.setdefault(anahtar, bytearray())
-            tampon.extend(pcm)
-
-            if _tepe(pcm) >= STT_ESIK:
-                self._son_ses[anahtar] = simdi
-            elif anahtar not in self._son_ses:
-                # Hic konusmadi: sadece on-rulo kadar tut
-                sinir = int(STT_ON_RULO * STT_ORNEKLEME) * 2
-                if len(tampon) > sinir:
-                    del tampon[: len(tampon) - sinir]
-                return
-
-            sinir = int((STT_EN_UZUN + STT_ON_RULO) * STT_ORNEKLEME) * 2
-            if len(tampon) > sinir:
-                gonderilecek = bytes(tampon)
-                tampon.clear()
-                self._son_ses.pop(anahtar, None)
-            elif simdi - self._son_ses.get(anahtar, simdi) >= STT_SESSIZLIK:
-                gonderilecek = bytes(tampon)
-                tampon.clear()
-                self._son_ses.pop(anahtar, None)
-
-        if gonderilecek:
-            self._kuyruga_ekle(anahtar, gonderilecek)
-
-    def _kuyruga_ekle(self, anahtar: tuple[int, int], pcm16: bytes) -> None:
-        temiz = _sessizligi_kirp(pcm16)
-        if len(temiz) < int(STT_EN_KISA * STT_ORNEKLEME) * 2:
-            return
-        try:
-            self._isler.put_nowait((anahtar, temiz))
-        except queue.Full:
-            log.info("[sesli] kuyruk dolu, parca atlandi.")
-
-    def _dongu(self) -> None:
-        while True:
-            anahtar, pcm = self._isler.get()
-            try:
-                metin = _yaziya_cevir(pcm)
-            except Exception as exc:
-                log.warning("[sesli] cozumleme hatasi: %s", exc)
-                continue
-            if not metin:
-                continue
-            log.info("[sesli] duyulan: %s", metin)
-            govde = _uyandirma_temizle(metin)
-            if not govde:
-                continue  # sadece uyandirma kelimesi duyuldu, komut yok
-            log.info("[sesli] komut: %s", govde)
-            _komutu_baslat(anahtar[0], anahtar[1], govde)
-
-
-ASISTAN = SesliAsistan()
-
-_UYANDIRMA = (
-    "hey pvs bot",
-    "hey pvs",
-    "hey pives",
-    "hey pivs",
-    "hey peves",
-    "hej pvs",
-    "pvs bot",
-    "pvs",
-    "pives",
-    "pivs",
-)
-
-_MUZIK_CAL = ("cal", "muzik ac", "muzik cal", "sarki ac", "sarki cal", "oynat")
-_MUZIK_DURDUR = ("durdur", "duraklat", "kes", "muzigi durdur", "sarkiyi durdur", "stop")
-_MUZIK_DEVAM = ("devam", "devam et", "calmaya devam", "resume")
-_MUZIK_GEC = ("gec", "sonraki", "sonraki sarki", "atla", "skip", "sarki gec")
-_SES_AC = ("sesi ac", "sesi yukselt", "sesi arttir", "ses ac")
-_SES_KIS = ("sesi kis", "sesi azalt", "sesi dusur")
-_GEL = ("gel", "buraya gel", "odaya gel", "sese gel", "kanala gel")
-_CIK = ("cik", "odadan cik", "sesten cik", "ayril")
-_CEK = ("cek", "getir", "yanima cek", "sese cek", "sese al", "buraya cek")
-_AT = ("at", "disari at", "odadan at", "sesten at", "kov")
-_SUSTUR = ("sustur", "mikrofonu kapat", "mute")
-_SUSTUR_AC = ("susturmayi ac", "susturmayi kaldir", "mikrofonu ac", "unmute")
-_SAGIR = ("sagirlastir", "kulakligi kapat", "deafen")
-_SAGIR_AC = ("sagirlastirmayi ac", "sagirlastirmayi kaldir", "undeafen")
-_ODA_AC = ("oda ac", "kanal ac", "oda olustur", "yeni oda")
-_ODA_ADI = ("oda adi", "kanal adi", "odanin adini", "oda ismini")
-_DUYURU = ("duyuru", "mesaj gonder", "herkese soyle", "yaz")
-
-
-def _uyandirma_temizle(metin: str) -> str | None:
-    """Metinde uyandirma kelimesi varsa geri kalan komutu dondurur."""
-    sade = _sadelestir(metin)
-    if not sade:
-        return None
-    cevreli = f" {sade} "
-    for ifade in _UYANDIRMA:
-        yer = cevreli.find(f" {ifade} ")
-        if yer >= 0:
-            return cevreli[yer + len(ifade) + 2 :].strip()
-    return None
-
-
-def _komut_ayristir(govde: str) -> tuple[str, dict]:
-    """"hey pvs bot" sonrasindaki Turkce metni eyleme cevirir."""
-    g = _sadelestir(govde)
-    if not g:
-        return "", {}
-    s = f" {g} "
-
-    def _kalani(ifade: str) -> tuple[str, str] | None:
-        yer = s.find(f" {ifade} ")
-        if yer < 0:
-            return None
-        return s[:yer].strip(), s[yer + len(ifade) + 2 :].strip()
-
-    def _ilk(ifadeler: tuple[str, ...]) -> tuple[str, str, str] | None:
-        # Uzun ifadeler once denenir: "odadan at", "at"tan once eslesmeli.
-        for ifade in sorted(ifadeler, key=len, reverse=True):
-            bulundu = _kalani(ifade)
-            if bulundu is not None:
-                return ifade, bulundu[0], bulundu[1]
-        return None
-
-    for ifadeler, eylem in ((_ODA_ADI, "oda_adi"), (_ODA_AC, "oda_ac")):
-        bulundu = _ilk(ifadeler)
-        if bulundu:
-            _, once, sonra = bulundu
-            return eylem, {"ad": sonra or once}
-
-    for ifadeler, eylem in (
-        (_SUSTUR_AC, "sustur_ac"),
-        (_SUSTUR, "sustur"),
-        (_SAGIR_AC, "sagir_ac"),
-        (_SAGIR, "sagir"),
-    ):
-        bulundu = _ilk(ifadeler)
-        if bulundu:
-            _, once, sonra = bulundu
-            ad = _sonek_temizle(_bastan_temizle(once)) or _bastan_temizle(sonra)
-            return eylem, {"ad": ad}
-
-    for ifadeler, eylem in (
-        (_MUZIK_GEC, "gec"),
-        (_MUZIK_DEVAM, "devam"),
-        (_MUZIK_DURDUR, "durdur"),
-        (_SES_AC, "ses_ac"),
-        (_SES_KIS, "ses_kis"),
-        (_GEL, "gel"),
-        (_CIK, "cik"),
-    ):
-        if _ilk(ifadeler):
-            return eylem, {}
-
-    for ifadeler, eylem in ((_CEK, "cek"), (_AT, "at")):
-        bulundu = _ilk(ifadeler)
-        if bulundu:
-            _, once, sonra = bulundu
-            ad = (
-                _sonek_temizle(_bastan_temizle(once))
-                or _bastan_temizle(sonra)
-                or once
-                or sonra
-            )
-            if ad:
-                return eylem, {"ad": _sonek_temizle(ad)}
-
-    bulundu = _ilk(_MUZIK_CAL)
-    if bulundu:
-        _, once, sonra = bulundu
-        # "cal bir sarki" gibi temizleme sonrasi bos kalan durumda ham metin
-        arama = _bastan_temizle(sonra) or sonra or _bastan_temizle(once) or once
-        if arama:
-            return "cal", {"arama": arama}
-
-    bulundu = _ilk(_DUYURU)
-    if bulundu:
-        _, once, sonra = bulundu
-        metin = sonra or once
-        if metin:
-            return "duyuru", {"metin": metin}
-
-    return "", {}
-
-
-def _mikrofon_mu(user) -> bool:
-    """Yayin/kamera acik kisilerin sesi mikrofon degil; komut sayilmaz."""
-    durum = getattr(user, "voice", None)
-    if durum is None:
-        return False
-    if getattr(durum, "self_stream", False) or getattr(durum, "self_video", False):
-        return False
-    return True
-
-
-def _uye_bul(guild: discord.Guild, ad: str) -> discord.Member | None:
-    hedef = _sadelestir(ad)
-    if not hedef:
-        return None
-
-    adaylar: dict[str, discord.Member] = {}
-    for uye in guild.members:
-        if uye.bot:
-            continue
-        for etiket in (uye.display_name, uye.name, getattr(uye, "global_name", None) or ""):
-            sade = _sadelestir(etiket)
-            if sade:
-                adaylar.setdefault(sade, uye)
-
-    if hedef in adaylar:
-        return adaylar[hedef]
-
-    for sade, uye in adaylar.items():
-        if sade.startswith(hedef) or hedef in sade.split():
-            return uye
-
-    yakin = difflib.get_close_matches(hedef, list(adaylar), n=1, cutoff=0.72)
-    if yakin:
-        return adaylar[yakin[0]]
-
-    # "ali yi sese cek" gibi fazladan kelimeleri atarak bastan sona dogru dene
-    kelimeler = hedef.split()
-    for uzunluk in range(len(kelimeler) - 1, 0, -1):
-        kisa = " ".join(kelimeler[:uzunluk])
-        if kisa in adaylar:
-            return adaylar[kisa]
-        for sade, uye in adaylar.items():
-            if sade.startswith(kisa):
-                return uye
-        yakin = difflib.get_close_matches(kisa, list(adaylar), n=1, cutoff=0.75)
-        if yakin:
-            return adaylar[yakin[0]]
-    return None
-
-
-def _bot_kanali(guild: discord.Guild) -> discord.VoiceChannel | None:
-    vc = guild.voice_client
-    kanal = getattr(vc, "channel", None) if vc is not None else None
-    return kanal if isinstance(kanal, discord.VoiceChannel) else None
-
-
-def _sesli_kanal(guild: discord.Guild, uye) -> discord.VoiceChannel | None:
-    durum = getattr(uye, "voice", None) if uye is not None else None
-    kanal = getattr(durum, "channel", None) if durum is not None else None
-    if isinstance(kanal, discord.VoiceChannel):
-        return kanal
-    kopru = KOPRULER.get(guild.id)
-    if kopru is not None and kopru.aktif:
-        aday = guild.get_channel(kopru.alici_kanal_id)
-        if isinstance(aday, discord.VoiceChannel):
-            return aday
-    return _bot_kanali(guild)
-
-
-def _asistani_dinlet(guild: discord.Guild, vc) -> None:
-    """Muzik calarken de sesli komutlar dinlensin."""
-    if not SESLI_KOMUT or voice_recv is None or not isinstance(vc, voice_recv.VoiceRecvClient):
-        return
-    if vc.is_listening():
-        return
-    try:
-        vc.listen(
-            KopruSink(None, sunucu_id=guild.id, yoksayilan_id=bot_alici.user.id if bot_alici.user else None)
-        )
-        log.info("[%s] sesli komut dinlemeye basladi.", guild.id)
-    except Exception as exc:
-        log.info("[%s] sesli komut dinlenemedi: %s", guild.id, exc)
-
-
-def _komutu_baslat(sunucu_id: int, kullanici_id: int, govde: str) -> None:
-    loop = getattr(bot_alici, "loop", None)
-    if loop is None or loop.is_closed():
-        return
-    try:
-        asyncio.run_coroutine_threadsafe(_sesli_komut(sunucu_id, kullanici_id, govde), loop)
-    except RuntimeError:
-        pass
-
-
-async def _sesli_yanit(uye, metin: str) -> None:
-    if uye is None:
-        log.info("[sesli] %s", metin)
-        return
-    try:
-        await uye.send(metin)
-    except Exception as exc:
-        log.info("[sesli] yanit gonderilemedi: %s", exc)
-
-
-async def _muzik_gec(sunucu_id: int) -> str:
-    kuyruk = KUYRUK.get(sunucu_id) or []
-    muzik = MUZIKLER.pop(sunucu_id, None)
-    if muzik is not None:
-        try:
-            muzik.vc.stop()
-        except Exception:
-            pass
-    if not kuyruk:
-        return "⏭️ Şarkıyı kestim, sırada başka şarkı yok."
-    await _siradakini_cal(sunucu_id)
-    return "⏭️ Geçtim, sıradaki şarkıya başladım."
-
-
-async def _siradakini_cal(sunucu_id: int) -> None:
-    kuyruk = KUYRUK.get(sunucu_id) or []
-    if not kuyruk:
-        return
-    guild = bot_alici.get_guild(sunucu_id)
-    if guild is None:
-        kuyruk.clear()
-        return
-    kanal = _bot_kanali(guild)
-    if kanal is None:
-        kuyruk.clear()
-        return
-    sorgu = kuyruk.pop(0)
-    try:
-        await _muzik_cal(guild, kanal, sorgu)
-    except Exception as exc:
-        log.info("[%s] siradaki sarki calinamadi: %s", sunucu_id, exc)
-        await _siradakini_cal(sunucu_id)
-
-
-async def _eylemi_uygula(guild: discord.Guild, uye, eylem: str, veri: dict) -> str:
-    gid = guild.id
-
-    if eylem == "cal":
-        arama = veri.get("arama") or ""
-        if gid in MUZIKLER:
-            KUYRUK.setdefault(gid, []).append(arama)
-            return f"➕ Sıraya ekledim: **{arama}**"
-        kanal = _sesli_kanal(guild, uye)
-        if kanal is None:
-            return "❌ Çalacak ses kanalı yok. Önce bir odaya gir ya da köprüyü aç."
-        muzik = await _muzik_cal(guild, kanal, arama)
-        return f"🎵 **{muzik.baslik}** çalıyor."
-
-    if eylem == "durdur":
-        muzik = MUZIKLER.get(gid)
-        if muzik is None:
-            return "ℹ️ Çalan bir şey yok."
-        muzik.vc.pause()
-        return "⏸️ Durdurdum."
-
-    if eylem == "devam":
-        muzik = MUZIKLER.get(gid)
-        if muzik is None:
-            return "ℹ️ Çalan bir şey yok."
-        muzik.vc.resume()
-        return "▶️ Devam ediyorum."
-
-    if eylem == "gec":
-        return await _muzik_gec(gid)
-
-    if eylem in ("ses_ac", "ses_kis"):
-        muzik = MUZIKLER.get(gid)
-        if muzik is None:
-            return "ℹ️ Çalan bir şey yok."
-        eski = SES_SEVIYESI.get(gid, 1.0)
-        yeni = min(2.0, eski * 1.3) if eylem == "ses_ac" else max(0.1, eski / 1.3)
-        SES_SEVIYESI[gid] = yeni
-        if hasattr(muzik.kaynak, "volume"):
-            muzik.kaynak.volume = yeni
-        return f"🔊 Ses %{int(yeni * 100)}."
-
-    if eylem == "gel":
-        kopru = KOPRULER.get(gid)
-        if kopru is not None and kopru.aktif:
-            return "ℹ️ Köprü açıkken oda değiştiremem. Önce köprüyü kapat."
-        kanal = getattr(getattr(uye, "voice", None), "channel", None)
-        if not isinstance(kanal, discord.VoiceChannel):
-            return "❌ Önce bir ses kanalına gir."
-        vc = await _kanala_baglan(guild, kanal, dinleyici=True)
-        _asistani_dinlet(guild, vc)
-        return f"✅ **{kanal.name}** odasına geldim."
-
-    if eylem == "cik":
-        kopru = KOPRULER.get(gid)
-        if kopru is not None and kopru.aktif:
-            await kopruyu_kapat(kopru)
-            return "🛑 Köprüyü kapattım, odadan çıktım."
-        vc = guild.voice_client
-        if vc is None:
-            return "ℹ️ Zaten seste değilim."
-        await vc.disconnect(force=True)
-        return "👋 Çıktım."
-
-    if eylem == "cek":
-        hedef = _uye_bul(guild, veri.get("ad") or "")
-        if hedef is None:
-            return f"❌ **{veri.get('ad')}** diye birini bulamadım."
-        kanal = _sesli_kanal(guild, uye)
-        if kanal is None:
-            return "❌ Çekecek oda yok, önce bir ses kanalına gir."
-        await hedef.move_to(kanal)
-        return f"➡️ **{hedef.display_name}** → **{kanal.name}**"
-
-    if eylem == "at":
-        hedef = _uye_bul(guild, veri.get("ad") or "")
-        if hedef is None:
-            return f"❌ **{veri.get('ad')}** diye birini bulamadım."
-        await hedef.move_to(None)
-        return f"⏏️ **{hedef.display_name}** sesten atıldı."
-
-    if eylem in ("sustur", "sustur_ac", "sagir", "sagir_ac"):
-        ad = veri.get("ad") or ""
-        hedef = (_uye_bul(guild, ad) if ad else None) or uye
-        if hedef is None:
-            return "❌ Kime uygulayacağımı anlamadım."
-        if eylem == "sustur":
-            await hedef.edit(mute=True)
-            return f"🔇 **{hedef.display_name}** susturuldu."
-        if eylem == "sustur_ac":
-            await hedef.edit(mute=False)
-            return f"🔊 **{hedef.display_name}** susturması açıldı."
-        if eylem == "sagir":
-            await hedef.edit(deafen=True)
-            return f"🔈 **{hedef.display_name}** sağırlaştırıldı."
-        await hedef.edit(deafen=False)
-        return f"🔉 **{hedef.display_name}** sağırlaştırması açıldı."
-
-    if eylem == "oda_ac":
-        ad = veri.get("ad") or "Yeni Oda"
-        yeni = await guild.create_voice_channel(ad)
-        return f"➕ **{yeni.name}** odası açıldı."
-
-    if eylem == "oda_adi":
-        vc = guild.voice_client
-        kanal = getattr(vc, "channel", None) if vc is not None else None
-        if not isinstance(kanal, discord.VoiceChannel):
-            return "❌ Seste değilim, adını değiştireceğim oda yok."
-        ad = veri.get("ad") or "Oda"
-        await kanal.edit(name=ad)
-        return f"✏️ Oda adı **{ad}** oldu."
-
-    if eylem == "duyuru":
-        metin = veri.get("metin") or ""
-        if not metin:
-            return "❌ Yazacak bir şey duymadım."
-        kanal = guild.system_channel
-        if kanal is None:
-            for aday in guild.text_channels:
-                if aday.permissions_for(guild.me).send_messages:
-                    kanal = aday
-                    break
-        if kanal is None:
-            return "❌ Mesaj atacak yazı kanalı bulamadım."
-        await kanal.send(metin)
-        return f"📝 **{kanal.name}** kanalına yazdım."
-
-    return ""
-
-
-async def _sesli_komut(sunucu_id: int, kullanici_id: int, govde: str) -> None:
-    guild = bot_alici.get_guild(sunucu_id)
-    if guild is None:
-        return
-    uye = guild.get_member(kullanici_id)
-    eylem, veri = _komut_ayristir(govde)
-    if not eylem:
-        await _sesli_yanit(uye, f"🤔 Anlamadım: *{govde}*")
-        return
-    try:
-        yanit = await _eylemi_uygula(guild, uye, eylem, veri)
-    except discord.Forbidden:
-        yanit = "❌ İznim yetmiyor. Botun **Üyeleri Taşı**, **Üyeleri Sustur** ve **Kanalları Yönet** izinleri olmalı."
-    except Exception as exc:
-        log.exception("[sesli] komut hatasi")
-        yanit = f"⚠️ Yapamadım: {type(exc).__name__}: {exc}"
-    if yanit:
-        await _sesli_yanit(uye, yanit)
-
-
 # ------------------------------------------------------------------ botlar
 
 intents = discord.Intents.default()
@@ -2275,7 +1807,9 @@ async def kopru_dur(interaction: discord.Interaction):
 
 
 @bot_alici.tree.command(name="muzik-cal", description="Alıcı odada şarkı çalar")
-@discord.app_commands.describe(arama="Şarkı adı veya YouTube bağlantısı")
+@discord.app_commands.describe(
+    arama="Şarkı adı ya da YouTube / Spotify / Deezer / Apple Music bağlantısı"
+)
 async def muzik_cal(interaction: discord.Interaction, arama: str):
     if interaction.guild is None or interaction.guild_id is None:
         await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
@@ -2301,6 +1835,28 @@ async def muzik_cal(interaction: discord.Interaction, arama: str):
         )
         return
 
+    # Muzik zaten caliyorsa calani kesip yenisini baslatmak yerine siraya al;
+    # sarki bitince _muzik_bitti -> _siradakini_cal sirayi kendisi isletir.
+    aktif = _caliyor(guild.id)
+    if aktif is not None:
+        kuyruk = KUYRUK.setdefault(guild.id, [])
+        if len(kuyruk) >= KUYRUK_SINIRI:
+            await interaction.edit_original_response(
+                content=(
+                    f"⚠️ Kuyruk dolu ({KUYRUK_SINIRI} şarkı). "
+                    "`/muzik-kes` ile temizleyip tekrar dene."
+                )
+            )
+            return
+        kuyruk.append(arama)
+        await interaction.edit_original_response(
+            content=(
+                f"➕ Kuyruğa eklendi ({len(kuyruk)}. sırada): **{arama[:80]}**\n"
+                f"Şu an çalan: **{aktif.baslik[:80]}**"
+            )
+        )
+        return
+
     try:
         muzik = await _muzik_cal(guild, kanal, arama)
     except Exception as exc:
@@ -2315,13 +1871,87 @@ async def muzik_cal(interaction: discord.Interaction, arama: str):
     )
 
 
-@bot_alici.tree.command(name="muzik-kes", description="Çalan müziği keser")
+@bot_alici.tree.command(
+    name="muzik-kes", description="Çalan müziği keser ve kuyruğu temizler"
+)
 async def muzik_kes(interaction: discord.Interaction):
     if interaction.guild_id is None:
         await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
         return
     _muzik_durdur(interaction.guild_id)
-    await interaction.response.send_message("⏹️ Müzik kesildi.", ephemeral=True)
+    kuyruk = KUYRUK.pop(interaction.guild_id, None) or []
+    ek = f" Kuyruktan {len(kuyruk)} şarkı silindi." if kuyruk else ""
+    await interaction.response.send_message(f"⏹️ Müzik kesildi.{ek}", ephemeral=True)
+
+
+@bot_alici.tree.command(
+    name="muzik-ses", description="Müzik ses seviyesini ayarlar (100 = normal)"
+)
+@discord.app_commands.describe(seviye="Yüzde olarak ses: 0 sessiz, 100 normal, 200 en yüksek")
+async def muzik_ses(
+    interaction: discord.Interaction,
+    seviye: discord.app_commands.Range[int, 0, 200],
+):
+    if interaction.guild_id is None:
+        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+        return
+
+    oran = seviye / 100
+    SES_SEVIYESI[interaction.guild_id] = oran
+
+    muzik = MUZIKLER.get(interaction.guild_id)
+    if muzik is None:
+        await interaction.response.send_message(
+            f"🔊 Ses **%{seviye}** olarak kaydedildi, müzik başlayınca uygulanacak.",
+            ephemeral=True,
+        )
+        return
+
+    if _ses_ayarla(muzik, oran):
+        await interaction.response.send_message(f"🔊 Ses **%{seviye}** yapıldı.", ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            "⚠️ Ses kaynağı bulunamadı, yeni şarkıda uygulanacak.", ephemeral=True
+        )
+
+
+@bot_alici.tree.command(
+    name="muzik-durum", description="Çalan şarkıyı, sesi ve kuyruğu gösterir"
+)
+async def muzik_durum(interaction: discord.Interaction):
+    if interaction.guild_id is None:
+        await interaction.response.send_message("❌ Bu komut sadece sunucu içinde çalışır.", ephemeral=True)
+        return
+
+    gid = interaction.guild_id
+    muzik = _caliyor(gid)
+    kuyruk = KUYRUK.get(gid) or []
+
+    embed = discord.Embed(
+        title="🎵 Müzik Durumu",
+        color=discord.Color.blurple() if muzik is not None else discord.Color.dark_grey(),
+    )
+    if muzik is not None:
+        embed.add_field(name="Çalan", value=muzik.baslik[:100], inline=False)
+        embed.add_field(name="Oda", value=_kanal_adi(gid, muzik.kanal_id), inline=True)
+        embed.add_field(
+            name="Geçen süre",
+            value=_sure_yazi(time.monotonic() - muzik.basladi),
+            inline=True,
+        )
+    else:
+        embed.add_field(name="Çalan", value="şu an müzik yok", inline=False)
+
+    embed.add_field(
+        name="Ses", value=f"%{int(round(SES_SEVIYESI.get(gid, 1.0) * 100))}", inline=True
+    )
+    if kuyruk:
+        satirlar = "\n".join(f"{i + 1}. {ad[:60]}" for i, ad in enumerate(kuyruk[:10]))
+        embed.add_field(name=f"Kuyruk ({len(kuyruk)})", value=satirlar, inline=False)
+    else:
+        embed.add_field(name="Kuyruk", value="boş", inline=False)
+
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot_alici.event
@@ -2332,7 +1962,10 @@ async def on_ready():
         try:
             await bot_alici.tree.sync()
             _senkronize_edildi = True
-            log.info("[/kopru-ac, /kopru-dur, /muzik-cal, /muzik-kes senkronize edildi]")
+            log.info(
+                "[/kopru-ac, /kopru-dur, /muzik-cal, /muzik-kes, "
+                "/muzik-ses, /muzik-durum senkronize edildi]"
+            )
         except Exception as exc:
             log.error("komut senkronizasyonu basarisiz: %s: %s", type(exc).__name__, exc)
 
@@ -2393,12 +2026,6 @@ async def main() -> None:
         threading.Thread(target=_muzik_hazirla, daemon=True).start()
     else:
         log.info("muzik hazir, ffmpeg: %s", MUZIK_FFMPEG)
-
-    if SESLI_KOMUT:
-        # Model (35 MB) ilk acilista inip yuklenir; bot girisini bekletmez.
-        threading.Thread(target=ASISTAN.baslat, daemon=True).start()
-    else:
-        log.info("sesli komut kapali (SESLI_KOMUT=0).")
 
     threading.Thread(target=run_flask, daemon=True).start()
 
