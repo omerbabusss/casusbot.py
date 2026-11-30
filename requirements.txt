@@ -1,19 +1,18 @@
-# Ses ALMA (dinleme) icin DAVE / E2EE destekli paket.
-# Bu satir, DAVE destekli discord.py fork'unu ve davey kripto kutuphanesini
-# kendisi kurar; ayrica "discord.py" satiri EKLEMEYIN (cakisma olur).
+# ---------------------------------------------------------------- ses (dinleme)
+# zacker150 fork'u: DAVE/E2EE destekli discord.py + voice_recv.
+# "discord.py" satirini AYRICA EKLEMEYIN (cakisma olur, bu paket getiriyor).
 discord-ext-voice-recv @ git+https://github.com/zacker150/discord-ext-voice-recv
 
-# DAVE (MLS) kriptografisi
+# DAVE (MLS) kriptografisi; sesi cozmek icin sart.
 davey>=0.1.6,<0.2
 
-# Render / UptimeRobot icin saglik sunucusu
+# -------------------------------------------------------- web / saglik sunucusu
+# Render + UptimeRobot icin basit "/" yaniti (bot.py icindeki Flask).
 Flask>=3.0,<4
 
-# Muzik: YouTube arama/cozme
+# --------------------------------------------------------------------- muzik
+# YouTube / SoundCloud arama ve ses akisi cozme.
 yt-dlp>=2024.3.10
 
-# Muzik: sunucuda ffmpeg kurmaya gerek kalmadan calisan ffmpeg ikilisi
+# Sunucuda ffmpeg kurmaya gerek kalmasin: ikiliyi paketten aliyoruz.
 imageio-ffmpeg>=0.4.9
-
-# Sesli komut: Turkce konusma tanima (ucretsiz, anahtarsiz, yerel model)
-vosk>=0.3.45
