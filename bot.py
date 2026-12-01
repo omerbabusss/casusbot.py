@@ -38,7 +38,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 from array import array
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
     import audioop  # PCM karistirmayi C'de yapar (cok daha hizli)
@@ -121,7 +121,7 @@ def _muzik_hazirla(*, kur: bool = True) -> bool:
                 [sys.executable, "-m", "pip", "install", "--no-cache-dir", *eksik],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=180,
             )
         except Exception as exc:
             log.warning("muzik paketleri kurulamadi: %s", exc)
@@ -453,7 +453,7 @@ _YTDLP_TEMEL = {
     "skip_download": True,
     "format": "bestaudio/best",
     "nocheckcertificate": True,
-    "socket_timeout": 15,
+    "socket_timeout": 8,
     "retries": 1,
     "extractor_retries": 1,
 }
@@ -463,14 +463,18 @@ _YTDLP_TEMEL = {
 _ISTEMCILER = (
     ("android_vr", "tv_embedded", "web_music"),
     ("ios", "android", "mweb"),
-    ("tv", "web_safari", "web_embedded"),
-    ("default",),
 )
 
 # Ayni sarki ikinci kez istenince aramayi bastan yapmamak icin onbellek.
 _ONBELLEK: "collections.OrderedDict[str, tuple[float, str, str]]" = collections.OrderedDict()
 ONBELLEK_OMRU = 900.0     # 15 dakika; yt-dlp akis adresleri saatlerce gecerli
 ONBELLEK_SINIRI = 80
+
+# Arama suresi siniri: eskiden adaylar sirayla denenip tek arama dakikalarca
+# surebiliyordu (komut "dusunuyor" halinde kaliyordu). Artik arama en fazla
+# ARAMA_SURESI saniye surer, komut da ARAMA_SINIRI saniyede kesin cevap verir.
+ARAMA_SURESI = 45.0
+ARAMA_SINIRI = 70.0
 
 
 def _onbellek_al(anahtar: str) -> tuple[str, str] | None:
@@ -650,11 +654,13 @@ def _aday_adresi(aday: dict) -> str | None:
     return None
 
 
-def _calinabilir(adres: str) -> dict | None:
+def _calinabilir(adres: str, bitis: float | None = None) -> dict | None:
     """Adayi ses akisina cevirir; YouTube ise istemcileri sirayla dener."""
     son_hata: Exception | None = None
     yt_istemciler = _ISTEMCILER if ("youtu" in adres) else ((),)
     for istemciler in yt_istemciler:
+        if bitis is not None and time.monotonic() > bitis:
+            break
         ek = {"extractor_args": {"youtube": {"player_client": list(istemciler)}}} if istemciler else {}
         try:
             with _ytdlp(ek) as ytdl:
@@ -676,13 +682,40 @@ def _calinabilir(adres: str) -> dict | None:
     return None
 
 
+def _ilk_calinabilir(adresler: list[str], bitis: float) -> tuple[dict | None, Exception | None]:
+    """Adaylari ayni anda cozer; ilk ses akisini yakalayan kazanir.
+
+    Eskiden adaylar sirayla deneniyordu: her aday 6 istemci x 8 saniye
+    bekleyebildigi icin tek arama dakikalar aliyor, komut "dusunuyor"
+    halinde kaliyordu. Paralel denemede ise ayni isi birkac saniyede biter.
+    """
+    if not adresler:
+        return None, None
+    son_hata: Exception | None = None
+    havuz = ThreadPoolExecutor(max_workers=min(4, len(adresler)))
+    try:
+        gelecekler = [havuz.submit(_calinabilir, adres, bitis) for adres in adresler]
+        for gelecek in as_completed(gelecekler):
+            try:
+                bilgi = gelecek.result()
+            except Exception as exc:
+                son_hata = exc
+                continue
+            if bilgi and bilgi.get("url"):
+                return bilgi, None
+    finally:
+        # Kalan denemeler arka planda kendi kendine bitsin; burada beklemeyiz.
+        havuz.shutdown(wait=False)
+    return None, son_hata
+
+
 def _ses_bul(arama: str) -> tuple[str, str]:
     """Sarki adini arar ve dogrudan ses akisi adresini dondurur.
 
     Sirayla: onbellek -> link cevirme (Spotify/Deezer/Apple Music) -> Deezer
-    ve iTunes ile isim duzeltme -> YouTube'da 20 sonucun en iyi 4 adayi ->
+    ve iTunes ile isim duzeltme -> YouTube'da 15 sonucun en iyi 3 adayi ->
     SoundCloud. yt-dlp bloklayan bir islem oldugu icin cagiran taraf thread'e
-    atar.
+    atar; adaylar paralel denenir ve ARAMA_SURESI saniyede kesilir.
     """
     if not _muzik_hazirla() or yt_dlp is None:
         raise RuntimeError(f"Muzik paketleri kurulu degil: {_MUZIK_HATASI}")
@@ -697,7 +730,8 @@ def _ses_bul(arama: str) -> tuple[str, str]:
         log.info("muzik onbellekten: %s", hazir[1][:60])
         return hazir
 
-    bitis = time.monotonic() + 60.0
+    log.info("muzik araniyor: %s", sorgu[:60])
+    bitis = time.monotonic() + ARAMA_SURESI
     son_hata: Exception | None = None
 
     # 1) Link verildiyse: YouTube dogrudan, diger servisler ada cevrilip aranir.
@@ -730,36 +764,38 @@ def _ses_bul(arama: str) -> tuple[str, str]:
         for ad in grup:
             if all(_sadelestir(ad) != _sadelestir(v) for v in aramalar):
                 aramalar.append(ad)
-    denemeler = list(dict.fromkeys(aramalar))[:5]
+    denemeler = list(dict.fromkeys(aramalar))[:3]
 
     for arama_metni in denemeler:
         if time.monotonic() > bitis:
             break
+        log.info("muzik araniyor (youtube): %s", arama_metni[:60])
         try:
-            adaylar = _ara("ytsearch", arama_metni, 20)
+            adaylar = _ara("ytsearch", arama_metni, 15)
         except Exception as exc:
             son_hata = exc
             log.info("youtube aramasi basarisiz (%s): %s", arama_metni[:32], str(exc)[:120])
             continue
 
-        for aday in _en_iyi_adaylar(adaylar, arama_metni, 4):
-            adres = _aday_adresi(aday)
-            if adres is None or time.monotonic() > bitis:
-                continue
-            try:
-                bilgi = _calinabilir(adres)
-            except Exception as exc:
-                son_hata = exc
-                continue
-            if bilgi and bilgi.get("url"):
-                baslik = bilgi.get("title") or aday.get("title") or sorgu
-                _onbellek_koy(anahtar, bilgi["url"], baslik)
-                log.info(
-                    "muzik kaynagi: %s | %s",
-                    bilgi.get("extractor_key") or "?",
-                    baslik[:60],
-                )
-                return bilgi["url"], baslik
+        adresler = [
+            adres
+            for adres in (
+                _aday_adresi(aday) for aday in _en_iyi_adaylar(adaylar, arama_metni, 3)
+            )
+            if adres
+        ]
+        bilgi, hata = _ilk_calinabilir(adresler, bitis)
+        if hata is not None:
+            son_hata = hata
+        if bilgi and bilgi.get("url"):
+            baslik = bilgi.get("title") or sorgu
+            _onbellek_koy(anahtar, bilgi["url"], baslik)
+            log.info(
+                "muzik kaynagi: %s | %s",
+                bilgi.get("extractor_key") or "?",
+                baslik[:60],
+            )
+            return bilgi["url"], baslik
 
     # 3) Son sans: SoundCloud (YouTube bloklasa bile genelde calar).
     for arama_metni in denemeler[:2]:
@@ -771,20 +807,21 @@ def _ses_bul(arama: str) -> tuple[str, str]:
             son_hata = exc
             log.info("soundcloud aramasi basarisiz: %s", str(exc)[:120])
             continue
-        for aday in _en_iyi_adaylar(adaylar, arama_metni, 2):
-            adres = _aday_adresi(aday)
-            if not adres:
-                continue
-            try:
-                bilgi = _calinabilir(adres)
-            except Exception as exc:
-                son_hata = exc
-                continue
-            if bilgi and bilgi.get("url"):
-                baslik = bilgi.get("title") or aday.get("title") or sorgu
-                _onbellek_koy(anahtar, bilgi["url"], baslik)
-                log.info("muzik kaynagi: soundcloud | %s", baslik[:60])
-                return bilgi["url"], baslik
+        adresler = [
+            adres
+            for adres in (
+                _aday_adresi(aday) for aday in _en_iyi_adaylar(adaylar, arama_metni, 2)
+            )
+            if adres
+        ]
+        bilgi, hata = _ilk_calinabilir(adresler, bitis)
+        if hata is not None:
+            son_hata = hata
+        if bilgi and bilgi.get("url"):
+            baslik = bilgi.get("title") or sorgu
+            _onbellek_koy(anahtar, bilgi["url"], baslik)
+            log.info("muzik kaynagi: soundcloud | %s", baslik[:60])
+            return bilgi["url"], baslik
 
     raise RuntimeError(f"Sarki bulunamadi: {str(son_hata)[:180]}")
 
@@ -893,7 +930,15 @@ async def _muzik_cal(
         raise RuntimeError(f"Muzik altyapisi eksik: {_MUZIK_HATASI}")
     ffmpeg = MUZIK_FFMPEG
 
-    adres, baslik = await asyncio.to_thread(_ses_bul, arama)
+    try:
+        adres, baslik = await asyncio.wait_for(
+            asyncio.to_thread(_ses_bul, arama), timeout=ARAMA_SINIRI
+        )
+    except asyncio.TimeoutError:
+        raise RuntimeError(
+            f"Sarki {int(ARAMA_SINIRI)} saniyede bulunamadi "
+            "(YouTube bu sunucudan yanit vermiyor). Birazdan tekrar dene."
+        )
     vc = await _kanala_baglan(guild, kanal, dinleyici=True)
 
     kaynak: discord.AudioSource = YastikKaynak(
@@ -1856,6 +1901,12 @@ async def muzik_cal(interaction: discord.Interaction, arama: str):
             )
         )
         return
+
+    # "Bot dusunuyor..." yerine ne oldugunu yaz; arama uzun surse de kullanici
+    # ne oldugunu goruyor.
+    await interaction.edit_original_response(
+        content=f"🔎 Şarkı aranıyor: **{arama[:80]}** …"
+    )
 
     try:
         muzik = await _muzik_cal(guild, kanal, arama)
