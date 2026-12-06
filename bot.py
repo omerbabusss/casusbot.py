@@ -1214,14 +1214,16 @@ async def kopruyu_kapat(kopru: Kopru, *, odalardan_cik: bool = True) -> None:
     await _baglantilari_temizle(kopru)
 
     if odalardan_cik:
-        for b in (bot_alici, bot_verici):
-            guild = b.get_guild(kopru.sunucu_id)
-            vc = guild.voice_client if guild else None
-            if vc is not None:
-                try:
-                    await vc.disconnect(force=True)
-                except Exception as exc:
-                    log.warning("[%s] odadan cikilamadi: %s", kopru.sunucu_id, exc)
+        # Alici (muzik) bot BILEREK odada birakilir, sadece verici ayrilir.
+        # Boylece bir sonraki /muzik-cal (ya da /kopru-ac) yeniden baglanmaz
+        # ve Discord'un "odaya katildi" giris sesi bir daha calmaz.
+        guild = bot_verici.get_guild(kopru.sunucu_id)
+        vc = guild.voice_client if guild else None
+        if vc is not None:
+            try:
+                await vc.disconnect(force=True)
+            except Exception as exc:
+                log.warning("[%s] verici odadan cikamadi: %s", kopru.sunucu_id, exc)
 
     kopru.vc_alici = None
     kopru.vc_verici = None
@@ -1848,7 +1850,9 @@ async def kopru_dur(interaction: discord.Interaction):
         await interaction.edit_original_response(content="ℹ️ Bu sunucuda açık bir köprü yok.")
         return
     await kopruyu_kapat(kopru)
-    await interaction.edit_original_response(content="🛑 Köprü kapatıldı, botlar odalardan ayrıldı.")
+    await interaction.edit_original_response(
+        content="🛑 Köprü kapatıldı: verici oda ayrıldı, alıcı bot odada kaldı (giriş sesi çıkmasın diye)."
+    )
 
 
 @bot_alici.tree.command(name="muzik-cal", description="Alıcı odada şarkı çalar")
@@ -1874,6 +1878,9 @@ async def muzik_cal(interaction: discord.Interaction, arama: str):
         ses = getattr(uye, "voice", None) if uye is not None else None
         if ses is not None and isinstance(ses.channel, discord.VoiceChannel):
             kanal = ses.channel
+    if kanal is None:
+        # Bot zaten bir odada duruyorsa orada cal: yeniden baglanmaz, giris sesi cikmaz.
+        kanal = _bot_kanali(guild)
     if kanal is None:
         await interaction.edit_original_response(
             content="❌ Çalacak oda yok. Önce `/kopru-ac` ile oda seç ya da bir ses kanalına gir."
